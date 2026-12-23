@@ -39,6 +39,28 @@ const APP_DIR = process.env.YM_APP_DIR || path.join(
   'Programs', 'YandexMusic');
 // Каталог проекта = каталог этого скрипта (переносимый). Можно переопределить YM_SLOP_DIR.
 const SLOP_DIR = process.env.YM_SLOP_DIR || __dirname;
+// Заводской шаблон конфига: config.json, удалённый пользователем, восстанавливается
+// из config.default.json (патчер при запуске) или вставляется загрузчиком при
+// следующем загрузке окна. Значения = дефолты, задокументированные в README.
+const DEFAULT_CONFIG_OBJ = {
+  'ai-music-behavior': 'dislike',
+  'ai-action-strict-tracks': false,
+  'show-artist-labels': false,
+  'show-track-labels': true,
+  'use-slopless-labeling': true,
+  'use-yandex-labeling': true,
+  'locale': 'ru',
+  'disable-intro': true,
+  'disable-analytics': true,
+  'window-border-width': 2,
+  'window-border-color': '#ff9d00',
+  'download-qualities': ['best', 'good'],
+  'download-flac': true,
+  'music-download-dir': ''
+};
+const DEFAULT_CONFIG_JSON = JSON.stringify(DEFAULT_CONFIG_OBJ, null, 2);
+// Литерал для вставки в код инъекции (строка JS с экранированными кавычками):
+const DEFAULT_CONFIG_LIT = JSON.stringify(DEFAULT_CONFIG_JSON);
 const ASAR_PATH = path.join(APP_DIR, 'resources', 'app.asar');
 const BACKUP_DIR = path.join(SLOP_DIR, 'backup');
 const MARKER = '// --- Slopless for Yandex Music (patched injection) ---';
@@ -114,7 +136,9 @@ const INJECTION = [
   '        const slopDir = "' + SLOP_DIR.replace(/\\/g, '\\\\') + '";',
   '        const slopScript = slopDir + "\\\\slopless-desktop.js";',
   '        if (!sfs.existsSync(slopScript)) { tlog("skip: no script"); return; }',
-  '        let slopCfg = {};',
+  '        const cfgPath = require("node:path").join(slopDir, "config.json");',
+'        if (!sfs.existsSync(cfgPath)) { try { sfs.writeFileSync(cfgPath, ' + DEFAULT_CONFIG_LIT + '); tlog("config.json recreated"); } catch (e) { tlog("cfg recreate err " + e.message); } }',
+'        let slopCfg = {};',
   '        try { slopCfg = JSON.parse(sfs.readFileSync(slopDir + "\\\\config.json", "utf8")); } catch (e) { tlog("cfg err " + e.message); }',
   '        const slopSrc = sfs.readFileSync(slopScript, "utf8");',
   '        tlog("exec len=" + slopSrc.length);',
@@ -722,26 +746,14 @@ const MULTIWINDOW_INJECTION = `  // --- multi-window: middle-click / context-men
           else mainWindow.hide();
         } catch (e) {}
       };
-      // app.quit(): идёт воспроизведение + открыты доп. окна и это не осознанный
-      // выход — прячем главное окно вместо уничтожения приложения
-      try {
-        const app = ELEW.app;
-        if (app && typeof app.quit === "function" && !globalThis.__sloplessQuitWrapped) {
-          globalThis.__sloplessQuitWrapped = true;
-          const origQuit = app.quit.bind(app);
-          app.quit = function () {
-            try {
-              mwlog("quit called: willQuit=" + state.willQuit + " playing=" + globalThis.__sloplessMainPlaying + " extra=" + slopExtraCount());
-              if (!state.willQuit && slopExtraCount() > 0 && globalThis.__sloplessMainPlaying === true) {
-                mwlog("quit intercepted (playing + extra window) -> hide main");
-                slopHideMain();
-                return;
-              }
-            } catch (e) {}
-            return origQuit();
-          };
-        }
-      } catch (e) {}
+      // app.quit НАМЕРЕННО не обёрнут: выход из трея (role "quit") идёт именно
+      // через него, а обёртка ломала осознанный выход (state.willQuit ставится
+      // лишь внутри before-quit, который обёртка не вызывала — приложение
+      // оставалось висеть в трее при игре). Сценарий «крестик не убивает
+      // приложение» исправлен в самом closeWindow (патчер правит его текст):
+      // главное окно прячется по зеркалу воспроизведения, доп. окна
+      // уничтожаются своим close(). Обработчик mainWindow "close" ниже
+      // защищён state.willQuit и выходу из трея не мешает.
       // закрытие главного окна (нативный крестик / window.close()): та же логика
       try {
         mainWindow.on("close", (event) => {
@@ -912,6 +924,12 @@ function main() {
   info('app dir: ' + APP_DIR);
   info('exe:     ' + EXE_PATH);
 
+  // config.json: удалённый пользователем восстанавливается из заводского шаблона
+  const DEFAULT_CFG_PATH = path.join(SLOP_DIR, 'config.default.json');
+  const LIVE_CFG_PATH = path.join(SLOP_DIR, 'config.json');
+  if (!fs.existsSync(DEFAULT_CFG_PATH)) { fs.writeFileSync(DEFAULT_CFG_PATH, DEFAULT_CONFIG_JSON, 'utf8'); info('заводской шаблон конфига создан: ' + DEFAULT_CFG_PATH); }
+  if (!fs.existsSync(LIVE_CFG_PATH)) { fs.copyFileSync(DEFAULT_CFG_PATH, LIVE_CFG_PATH); info('config.json восстановлен из шаблона'); }
+
   const asarBuf = fs.readFileSync(ASAR_PATH);
   const { header } = parseAsar(asarBuf);
 
@@ -934,6 +952,44 @@ function main() {
     indexSrc = indexSrc.slice(0, lineEnd + 1) + INJECTION_FULL + '\n' + indexSrc.slice(lineEnd + 1);
     info('index.js: загрузчик вставлен после якоря (позиция ' + pos + ')');
   }
+  // closeWindow — точечная правка исходного текста:
+  //  * доп. окно (есть в __sloplessTrustedWC) просто уничтожается своим close(),
+  //    вместо прятанья/quit всего приложения;
+  //  * главное окно при крестике решает по зеркалу __sloplessMainPlaying
+  //    (реальное состояние плеера ГЛАВНОГО окна), а не по общему
+  //    state.player.isPlaying, который портится IPC-состоянием доп. окон.
+  const CW_OLD = 'const closeWindow = (window) => {\n' +
+    '  if ([Platform.WINDOWS, Platform.LINUX].includes(devicePlatform)) {\n' +
+    '    if (state.player.isPlaying) {';
+  const CW_NEW = 'const closeWindow = (window) => {\n' +
+    '  if (globalThis.__sloplessTrustedWC && globalThis.__sloplessTrustedWC.has(window.webContents)) {\n' +
+    '    window.close();\n' +
+    '    return;\n' +
+    '  }\n' +
+    '  if ([Platform.WINDOWS, Platform.LINUX].includes(devicePlatform)) {\n' +
+    '    if (globalThis.__sloplessMainPlaying === undefined ? state.player.isPlaying : globalThis.__sloplessMainPlaying) {';
+  const cwPos = indexSrc.indexOf(CW_OLD);
+  if (cwPos === -1) die('якорь closeWindow не найден — версия несовместима, см. README');
+  if (indexSrc.indexOf(CW_OLD, cwPos + 1) !== -1) die('якорь closeWindow найден более одного раза — версия несовместима, см. README');
+  indexSrc = indexSrc.replace(CW_OLD, CW_NEW);
+  info('index.js: closeWindow пропатчен (зеркало плеера + destroy доп. окон)');
+  // Хендлер WINDOW_CLOSE привязан к ГЛАВНОМУ окну, а доверенным сентдером стал и
+  // доп. окно (из-за trust-патча): крестик доп. окна попадал в closeWindow(главное)
+  // и убивал приложение. Роутим хендлер на окно-сентдер через fromWebContents.
+  const WC_OLD = '  registry.registerOn(IpcChannel.WINDOW_CLOSE, RendererTrustProfile.APPLICATION, () => {\n' +
+    '    eventsLogger.info("Event received", IpcChannel.WINDOW_CLOSE);\n' +
+    '    closeWindow(window);\n' +
+    '  });';
+  const WC_NEW = '  registry.registerOn(IpcChannel.WINDOW_CLOSE, RendererTrustProfile.APPLICATION, (ev) => {\n' +
+    '    eventsLogger.info("Event received", IpcChannel.WINDOW_CLOSE);\n' +
+    '    const slopCloseWin = (ev && ev.sender) ? electron.BrowserWindow.fromWebContents(ev.sender) : null;\n' +
+    '    closeWindow(slopCloseWin || window);\n' +
+    '  });';
+  const wcPos = indexSrc.indexOf(WC_OLD);
+  if (wcPos === -1) die('якорь WINDOW_CLOSE не найден — версия несовместима, см. README');
+  if (indexSrc.indexOf(WC_OLD, wcPos + 1) !== -1) die('якорь WINDOW_CLOSE найден более одного раза — версия несовместима, см. README');
+  indexSrc = indexSrc.replace(WC_OLD, WC_NEW);
+  info('index.js: хендлер WINDOW_CLOSE роутится на окно-сентдер');
   indexSrc = patchIpcTrust(indexSrc);
   const patchedIndexBuf = Buffer.from(indexSrc, 'utf8');
 

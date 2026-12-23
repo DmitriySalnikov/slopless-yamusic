@@ -1,0 +1,19 @@
+{
+  "ai-music-behavior": "dislike",
+  "ai-action-strict-tracks": false,
+  "show-artist-labels": false,
+  "show-track-labels": true,
+  "use-slopless-labeling": true,
+  "use-yandex-labeling": true,
+  "locale": "ru",
+  "disable-intro": true,
+  "disable-analytics": true,
+  "window-border-width": 2,
+  "window-border-color": "#ff9d00",
+  "download-qualities": [
+    "best",
+    "good"
+  ],
+  "download-flac": true,
+  "music-download-dir": ""
+}
