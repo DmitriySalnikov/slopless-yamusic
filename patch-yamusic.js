@@ -345,19 +345,342 @@ const MULTIWINDOW_INJECTION = `  // --- multi-window: middle-click / context-men
           return u;
         } catch (e) { return u; }
       };
+      // --- скачивание треков и альбомов через контекстное меню ---
+      // Механизм — тот же, что у расширения «для анализа» (yamusic-downloader-pro):
+      //   /tracks/{id}               — метаданные трека (имя для файла);
+      //   /tracks/{id}/download-info — MP3-варианты (bitrateInKbps) + downloadInfoUrl (XML);
+      //   /albums/{id}/with-tracks   — треки альбома (volumes — массив массивов по дискам).
+      // Из XML (host/path/ts/s) собираем подписанную ссылку: MD5 от (соль + path + s).
+      // Куки подставляются net-запросом автоматически из defaultSession (клиент залогинен);
+      // при 401/403 — повтор с явным Cookie-заголовком из cookie-jar сессии.
+      // Качество — из config.json: download-qualities = ["best"|"good"|"low", ...]
+      // (число кнопок = длина массива), music-download-dir — папка автосохранения.
+      const dlpath = require("node:path");
+      const dlcrypto = require("node:crypto");
+      const DL_API = "https://api.music.yandex.ru";
+      const DL_SALT = "XGRlBW9FXlekgbPrRHuSiA";
+      const DL_TIER_LABEL = { best: "наивысшее качество", good: "хорошее качество", low: "низкое качество" };
+      const dlLog = (m) => mwlog("dl " + m);
+      const dlCfg = () => { try { return JSON.parse(mwfs.readFileSync(SLOP_CFG, "utf8")); } catch (e) { return {}; } };
+      const dlTiers = () => {
+        const cfg = dlCfg();
+        let arr = cfg["download-qualities"];
+        if (!Array.isArray(arr)) arr = ["best", "good"];
+        const allowed = ["best", "good", "low"];
+        const out = [];
+        for (const t of arr) { if (allowed.indexOf(t) !== -1 && out.indexOf(t) === -1) out.push(t); }
+        return out.length ? out.slice(0, 3) : ["best", "good"];
+      };
+      const dlToast = (title, body) => {
+        try { const n = new ELEW.Notification({ title: "Яндекс Музыка — " + title, body: String(body) }); n.show(); } catch (e) { dlLog("toast err " + (e && e.message)); }
+        dlLog("toast: " + title + " | " + body);
+      };
+      // недопустимые в имени файла символы: / \\ : * ? " < > | (через fromCharCode — без экранирования)
+      const DL_BAD = String.fromCharCode(47, 92, 58, 42, 63, 34, 60, 62, 124);
+      const dlSanitize = (s) => {
+        const src = String(s || "");
+        let out = "";
+        for (let i = 0; i < src.length; i++) {
+          const ch = src.charAt(i);
+          out += (DL_BAD.indexOf(ch) !== -1 || src.charCodeAt(i) < 32) ? "_" : ch;
+        }
+        out = out.replace(/ +/g, " ").trim();
+        return out.slice(0, 180) || "track";
+      };
+      const dlXmlField = (xml, tag) => {
+        const open = "<" + tag + ">";
+        const close = "</" + tag + ">";
+        const i = xml.indexOf(open);
+        if (i === -1) return "";
+        const j = xml.indexOf(close, i + open.length);
+        return j === -1 ? "" : xml.slice(i + open.length, j);
+      };
+      const dlCookieHeader = async (url) => {
+        try {
+          const cookies = await ELEW.session.defaultSession.cookies.get({ url: url });
+          return cookies.map(c => c.name + "=" + c.value).join("; ");
+        } catch (e) { return ""; }
+      };
+      const dlReqText = (url, extraCookie, extraHeaders) => new Promise((resolve, reject) => {
+        try {
+          const opts = { url: url, method: "GET" };
+          const h = Object.assign({}, extraHeaders || {});
+          if (extraCookie) h.Cookie = extraCookie;
+          if (Object.keys(h).length) opts.headers = h;
+          const req = ELEW.net.request(opts);
+          let buf = "";
+          req.on("response", (res) => {
+            res.on("data", (c) => { buf += c; });
+            res.on("end", () => resolve({ status: res.statusCode, text: buf }));
+          });
+          req.on("error", (e) => reject(new Error("net: " + (e && e.message))));
+          req.end();
+        } catch (e) { reject(e); }
+      });
+      const dlJson = async (url) => {
+        // net.request НЕ подставляет куки сам — явный Cookie-заголовок из
+        // cookie-jar сессии (клиент залогинен через defaultSession).
+        const ck = await dlCookieHeader(url);
+        let r = await dlReqText(url, ck);
+        dlLog("json ..." + url.slice(-42) + " status=" + r.status + " body=" + r.text.slice(0, 90).replace(/[\\r\\n]+/g, " "));
+        if ((r.status === 401 || r.status === 403) && ck) {
+          dlLog("json unauthorized despite cookies");
+        }
+        if (r.status !== 200) throw new Error("API " + r.status);
+        try { return JSON.parse(r.text); } catch (e) { throw new Error("API parse: " + r.text.slice(0, 80)); }
+      };
+      const dlText = async (url) => {
+        const r = await dlReqText(url, "");
+        if (r.status !== 200) throw new Error("info " + r.status);
+        return r.text;
+      };
+      // выбор варианта под уровень: best — максимум, good — второй (или 320+), low — минимум
+      const dlPickVariant = (infoResult, tier) => {
+        const pool = (Array.isArray(infoResult) ? infoResult : []).filter(v => v && v.codec === "mp3" && !v.preview);
+        pool.sort((a, b) => (b.bitrateInKbps || 0) - (a.bitrateInKbps || 0));
+        if (!pool.length) return null;
+        if (tier === "low") return pool[pool.length - 1];
+        if (tier === "good") {
+          if (pool.length > 1) return pool[1];
+          const g = pool.find(v => (v.bitrateInKbps || 0) >= 320);
+          return g || pool[0];
+        }
+        return pool[0];
+      };
+      // lossless через get-file-info: подпись hmac-sha256 ключом десктоп-клиента,
+      // заголовок X-Yandex-Music-Client. «Lossless» у Яндекса сейчас — это FLAC
+      // в MP4-контейнере (codec flac-mp4); отдаётся только при активной подписке
+      // и только если трек есть в каталоге lossless (иначе сервер вернёт mp3).
+      const DL_SIGN_KEY = "kzqU4XhfCaY6B6JTHODeq5";
+      const DL_CLIENT = "YandexMusicDesktopAppWindows/5.95.0";
+      const DL_LOSSLESS_CODECS = "flac,flac-mp4,aac-mp4,he-aac-mp4,aac,he-aac,mp3";
+      const dlFileInfo = async (trackId) => {
+        const ts = Math.floor(Date.now() / 1000);
+        const codecsJoined = DL_LOSSLESS_CODECS.split(",").join("");
+        const message = ts + trackId + "lossless" + codecsJoined + "raw";
+        const sign = dlcrypto.createHmac("sha256", DL_SIGN_KEY).update(message).digest("base64");
+        const url = DL_API + "/get-file-info?ts=" + ts + "&trackId=" + trackId +
+          "&quality=lossless&codecs=" + encodeURIComponent(DL_LOSSLESS_CODECS) +
+          "&transports=raw&sign=" + encodeURIComponent(sign.slice(0, -1));
+        const ck = await dlCookieHeader(url);
+        const r = await dlReqText(url, ck, { "X-Yandex-Music-Client": DL_CLIENT });
+        dlLog("file-info ..." + trackId + " status=" + r.status);
+        if (r.status !== 200) throw new Error("file-info " + r.status);
+        try {
+          const j = JSON.parse(r.text);
+          return (j.result && j.result.downloadInfo) || null;
+        } catch (e) { throw new Error("file-info parse"); }
+      };
+      // выбор файла под уровень: для «best» сначала пробуем lossless (FLAC),
+      // иначе старый путь mp3 через download-info + XML + md5-подпись.
+      const dlResolveFile = async (trackId, tier) => {
+        const cfg = dlCfg();
+        let flacTried = false;
+        if (tier === "best" && cfg["download-flac"] !== false) {
+          flacTried = true;
+          try {
+            const d = await dlFileInfo(trackId);
+            if (d && Array.isArray(d.urls) && d.urls.length && typeof d.codec === "string" && d.codec.indexOf("flac") === 0) {
+              dlLog("lossless variant for " + trackId + " (" + d.codec + ")");
+              return { url: d.urls[0], ext: "flac", kind: "flac", bitrate: d.bitrate || 0, fallback: false };
+            }
+          } catch (e) { dlLog("file-info err " + (e && e.message)); }
+        }
+        const info = await dlJson(DL_API + "/tracks/" + trackId + "/download-info");
+        const variant = dlPickVariant(info && info.result, tier);
+        if (!variant || !variant.downloadInfoUrl) throw new Error("нет MP3-варианта");
+        const xml = await dlText(variant.downloadInfoUrl);
+        const host = dlXmlField(xml, "host");
+        const p = dlXmlField(xml, "path");
+        const ts = dlXmlField(xml, "ts");
+        const s = dlXmlField(xml, "s");
+        if (!host || !p || !ts || !s) throw new Error("плохой XML");
+        const sign = dlcrypto.createHash("md5").update(DL_SALT + p.substring(1) + s).digest("hex");
+        return {
+          url: "https://" + host + "/get-mp3/" + sign + "/" + ts + p,
+          ext: "mp3", kind: "mp3", bitrate: variant.bitrateInKbps || 0,
+          fallback: flacTried
+        };
+      };
+      // Описания качества для уведомлений: формат + битрейт; признак фолбэка
+      // показываем только когда он реально случился (lossless пробовали и
+      // пришёл MP3) — «нет фолбэка» в тост не пишем.
+      const dlQualityLabel = (f) => {
+        if (!f) return "";
+        if (f.kind === "flac") return "FLAC (lossless" + (f.bitrate ? ", " + f.bitrate + " кбит/с" : "") + ")";
+        return "MP3 " + (f.bitrate || "?") + " кбит/с";
+      };
+      const dlFallbackLabel = (f) => (f && f.fallback ? ", фолбэк на MP3: да" : "");
+      const dlPluralTracks = (n) => {
+        const m10 = n % 10, m100 = n % 100;
+        if (m10 === 1 && m100 !== 11) return "трек";
+        if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return "трека";
+        return "треков";
+      };
+      const dlDownloadFile = (url, destPath) => new Promise((resolve, reject) => {
+        try {
+          const req = ELEW.net.request({ url: url, method: "GET" });
+          req.on("response", (res) => {
+            if (res.statusCode !== 200) { res.resume(); reject(new Error("файл " + res.statusCode)); return; }
+            const out = mwfs.createWriteStream(destPath);
+            res.on("error", (e) => { try { out.destroy(); } catch (e2) {} reject(e); });
+            out.on("error", reject);
+            out.on("finish", () => { try { out.close(); } catch (e) {} resolve(destPath); });
+            res.pipe(out);
+          });
+          req.on("error", reject);
+          req.end();
+        } catch (e) { reject(e); }
+      });
+      const dlSaveTrack = async (trackId, tier, win) => {
+        try {
+          const meta = await dlJson(DL_API + "/tracks/" + trackId);
+          const t = (meta && meta.result && meta.result[0]) || {};
+          const artists = (t.artists || []).map(a => a && a.name).filter(Boolean).join(", ") || "Unknown Artist";
+          const version = t.version ? " (" + t.version + ")" : "";
+          const baseName = dlSanitize(artists + " - " + (t.title || "Unknown Title") + version);
+          const file = await dlResolveFile(trackId, tier);
+          const cfg = dlCfg();
+          const dir = typeof cfg["music-download-dir"] === "string" ? cfg["music-download-dir"].trim() : "";
+          let dest;
+          if (dir) {
+            dest = dlpath.join(dir, baseName + "." + file.ext);
+          } else {
+            const res = await ELEW.dialog.showSaveDialog(win, {
+              title: "Сохранить трек",
+              defaultPath: baseName + "." + file.ext,
+              filters: [{ name: "Аудио", extensions: [file.ext === "flac" ? "flac" : "mp3"] }]
+            });
+            if (!res || res.canceled || !res.filePath) { dlLog("cancelled " + trackId); return; }
+            dest = res.filePath;
+          }
+          dlLog("saving " + dest + " tier=" + tier);
+          await dlDownloadFile(file.url, dest);
+          dlToast("Скачивание завершено", baseName + "." + file.ext + " — " + dlQualityLabel(file) + dlFallbackLabel(file) + (dir ? " — сохранено в " + dir : ""));
+        } catch (e) {
+          dlLog("saveTrack err " + (e && e.message));
+          dlToast("Ошибка скачивания", "трек " + trackId + ": " + ((e && e.message) || e));
+        }
+      };
+      const dlAlbumTracks = async (albumId) => {
+        const tracks = [];
+        const seen = {};
+        let page = 0;
+        for (let i = 0; i < 100; i++) {
+          const j = await dlJson(DL_API + "/albums/" + albumId + "/with-tracks?limit=100&page=" + page);
+          const res = (j && j.result) || {};
+          const vols = res.volumes || [];
+          let added = 0;
+          for (const v of vols) {
+            if (!Array.isArray(v)) continue;
+            for (const t of v) { if (t && t.id && !seen[t.id]) { seen[t.id] = 1; tracks.push(t); added++; } }
+          }
+          const total = (res.pager && res.pager.total) || 0;
+          if (!added || (total && tracks.length >= total)) break;
+          page++;
+        }
+        return tracks;
+      };
+      const dlSaveAlbum = async (albumId, tier, win) => {
+        try {
+          const tracks = await dlAlbumTracks(albumId);
+          if (!tracks.length) throw new Error("альбом пуст или недоступен");
+          const cfg = dlCfg();
+          let dir = typeof cfg["music-download-dir"] === "string" ? cfg["music-download-dir"].trim() : "";
+          if (!dir) {
+            const res = await ELEW.dialog.showOpenDialog(win, { title: "Выберите папку для альбома", properties: ["openDirectory", "createDirectory"] });
+            if (!res || res.canceled || !res.filePaths || !res.filePaths.length) { dlLog("album cancelled " + albumId); return; }
+            dir = res.filePaths[0];
+          }
+          dlLog("album " + albumId + " -> " + dir + " (" + tracks.length + " tracks, tier=" + tier + ")");
+          let ok = 0, fail = 0;
+          const quals = [];
+          for (let i = 0; i < tracks.length; i++) {
+            const t = tracks[i];
+            const artists = (t.artists || []).map(a => a && a.name).filter(Boolean).join(", ") || "Unknown Artist";
+            const version = t.version ? " (" + t.version + ")" : "";
+            const num = (i + 1 < 10 ? "0" : "") + (i + 1);
+            const baseName = dlSanitize(num + " - " + artists + " - " + (t.title || "Unknown Title") + version);
+            try {
+              const file = await dlResolveFile(t.id, tier);
+              await dlDownloadFile(file.url, dlpath.join(dir, baseName + "." + file.ext));
+              ok++;
+              quals.push(file);
+            } catch (e) {
+              fail++;
+              dlLog("track " + t.id + " err " + (e && e.message));
+            }
+            if (i % 5 === 4) dlToast("Скачивание альбома", "готово " + (i + 1) + " из " + tracks.length);
+          }
+          const tally = {};
+          let fbCount = 0;
+          for (const f of quals) {
+            const k = dlQualityLabel(f);
+            tally[k] = (tally[k] || 0) + 1;
+            if (f.fallback) fbCount++;
+          }
+          const parts = [];
+          for (const k of Object.keys(tally)) parts.push(k + " ×" + tally[k]);
+          dlToast("Альбом скачан", ok + " из " + tracks.length + " " + dlPluralTracks(tracks.length) +
+            (parts.length ? ": " + parts.join(", ") : "") +
+            (fail ? ", ошибок: " + fail : "") +
+            (fbCount ? ", фолбэк на MP3: " + fbCount : "") +
+            " — в " + dir);
+        } catch (e) {
+          dlLog("saveAlbum err " + (e && e.message));
+          dlToast("Ошибка скачивания альбома", "альбом " + albumId + ": " + ((e && e.message) || e));
+        }
+      };
+      // контекст «трек/альбом»: ссылка takes priority над текущей страницей
+      const dlDetect = (linkUrl, pageUrl) => {
+        const ids = (u) => {
+          const out = { trackId: null, albumId: null };
+          const mt = /trackId=([0-9]+)/.exec(u || "");
+          if (mt) out.trackId = mt[1];
+          const ma = /albumId=([0-9]+)/.exec(u || "");
+          if (ma) out.albumId = ma[1];
+          return out;
+        };
+        const fromLink = linkUrl ? ids(linkUrl) : null;
+        if (fromLink && fromLink.trackId) return { trackId: fromLink.trackId };
+        const fromPage = ids(pageUrl);
+        if (fromPage.trackId) return { trackId: fromPage.trackId };
+        if (fromLink && fromLink.albumId) return { albumId: fromLink.albumId };
+        if (fromPage.albumId) return { albumId: fromPage.albumId };
+        return null;
+      };
       // Контекстное меню для ЛЮБОГО окна (главного и доп.) — общая функция.
       const installContextMenu = (wc, win) => {
         wc.on("context-menu", (event, params) => {
           try {
             const linkUrl = params && params.linkURL;
+            const pageUrl = (params && params.pageURL) || (wc.getURL ? wc.getURL() : "") || "";
             const template = [];
+            mwlog("ctx: link=" + String(linkUrl || "-").slice(0, 70) + " page=" + String(pageUrl).slice(0, 60));
+            // Кнопки скачивания — только в контексте трека или альбома:
+            // ссылка/страница трека (trackId) -> кнопка(и) трека;
+            // ссылка/страница альбома (albumId) -> кнопка(и) альбома.
+            const dlCtx = dlDetect(linkUrl, pageUrl);
+            mwlog("ctx dl: " + JSON.stringify(dlCtx) + " tiers=" + JSON.stringify(dlTiers()));
+            if (dlCtx) {
+              const isTrack = !!dlCtx.trackId;
+              const dlId = isTrack ? dlCtx.trackId : dlCtx.albumId;
+              const tiers = dlTiers();
+              for (const tier of tiers) {
+                template.push({
+                  label: (isTrack ? "Скачать трек" : "Скачать альбом") + " — " + DL_TIER_LABEL[tier],
+                  click: () => { try { if (isTrack) dlSaveTrack(dlId, tier, win); else dlSaveAlbum(dlId, tier, win); } catch (e) {} }
+                });
+              }
+              template.push({ type: "separator" });
+            }
             // на ссылке приложения — «Открыть в новом окне»
             if (linkUrl && isAppUrl(linkUrl)) {
               template.push({ label: "Открыть в новом окне", click: () => openInNewWindow(linkUrl) });
             }
             // на ссылке копируем саму ссылку; на пустоте — ссылку текущей страницы,
             // в виде, открываемом в браузере
-            const rawCopy = linkUrl || (params && params.pageURL) || (wc.getURL ? wc.getURL() : "") || "";
+            const rawCopy = linkUrl || pageUrl;
             const copyUrl = toWebUrl(rawCopy);
             if (copyUrl) {
               template.push({
@@ -613,6 +936,15 @@ function main() {
   }
   indexSrc = patchIpcTrust(indexSrc);
   const patchedIndexBuf = Buffer.from(indexSrc, 'utf8');
+
+  // Синтаксическая проверка index.js с инъекцией ПЕРЕД пересборкой asar —
+  // опечатка в инъекции не должна «уезжать» в неперезапускаемое приложение.
+  // vm.Script только компилирует (не исполняет), так что Side-effect'ов нет.
+  try {
+    new (require('vm').Script)(indexSrc, { filename: 'index.js' });
+  } catch (e) {
+    die('index.js с инъекцией содержит синтаксическую ошибку (' + (e && e.message) + ') — asar НЕ тронут');
+  }
 
   const { out, headerSha } = rebuildAsar(asarBuf, patchedIndexBuf);
   info('новый asar: ' + out.length + ' байт, header sha256=' + headerSha.slice(0, 16) + '…');

@@ -1,0 +1,4 @@
+config.json
+window-state.json
+*.log
+backup/
