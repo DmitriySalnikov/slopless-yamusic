@@ -1,0 +1,26 @@
+registered 2026-12-23T12:36:26.905Z
+2026-12-23T12:36:26.907Z winstate applied {"x":0,"y":807,"width":899,"height":650} maximized=false
+2026-12-23T12:36:26.907Z winstate listeners registered
+2026-12-23T12:36:26.907Z multiwin multiwindow hooks installed
+2026-12-23T12:36:27.124Z fired url=music-application://desktop/
+2026-12-23T12:36:27.125Z exec len=20768
+2026-12-23T12:36:27.154Z exec ok undefined
+2026-12-23T12:36:31.988Z hooked extra window
+2026-12-23T12:36:31.990Z multiwin opened new window for music-application://desktop/album?albumId=43394278
+2026-12-23T12:36:32.146Z multiwin accent api: "0f7d32ff"
+2026-12-23T12:36:32.146Z multiwin newwin css: width=2 color=#0f7d32ff badgeText=#fff
+2026-12-23T12:36:32.180Z fired url=music-application://desktop/
+2026-12-23T12:36:32.180Z exec len=20768
+2026-12-23T12:36:32.199Z exec ok undefined
+2026-12-23T12:36:32.505Z multiwin navigated new window (app-ready) -> /album?albumId=43394278
+2026-12-23T12:36:36.912Z multiwin copied https://music.yandex.ru/album/43394278/track/154437436
+2026-12-23T12:36:43.669Z multiwin new window closed
+2026-12-23T12:37:36.763Z multiwin main playing mirror: true
+2026-12-23T12:38:03.033Z multiwin main playing mirror: true
+2026-12-23T12:40:25.953Z multiwin main playing mirror: true
+2026-12-23T12:42:24.951Z multiwin main playing mirror: true
+2026-12-23T12:45:47.618Z multiwin main playing mirror: true
+2026-12-23T12:47:33.704Z multiwin main playing mirror: true
+2026-12-23T12:49:55.668Z multiwin main playing mirror: true
+2026-12-23T12:52:40.456Z multiwin main playing mirror: true
+2026-12-23T12:54:31.173Z multiwin main playing mirror: true
