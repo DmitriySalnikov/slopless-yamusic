@@ -39,9 +39,10 @@ const APP_DIR = process.env.YM_APP_DIR || path.join(
   'Programs', 'YandexMusic');
 // Каталог проекта = каталог этого скрипта (переносимый). Можно переопределить YM_SLOP_DIR.
 const SLOP_DIR = process.env.YM_SLOP_DIR || __dirname;
-// Заводской шаблон конфига: config.json, удалённый пользователем, восстанавливается
-// из config.default.json (патчер при запуске) или вставляется загрузчиком при
-// следующем загрузке окна. Значения = дефолты, задокументированные в README.
+// Заводской шаблон конфига: единственный источник — эта константа (отдельного
+// файла-шаблона в папке проекта нет). config.json, удалённый пользователем,
+// восстанавливается из неё патчером при запуске или загрузчиком при следующем
+// открытии окна. Значения = дефолты, задокументированные в README.
 const DEFAULT_CONFIG_OBJ = {
   'ai-music-behavior': 'dislike',
   'ai-action-strict-tracks': false,
@@ -55,6 +56,7 @@ const DEFAULT_CONFIG_OBJ = {
   'window-border-width': 2,
   'window-border-color': '#ff9d00',
   'download-qualities': ['best', 'good'],
+  'restore-page': true,
   'download-flac': true,
   'music-download-dir': ''
 };
@@ -180,14 +182,47 @@ const WINSTATE_INJECTION = `  // --- window state persistence (Slopless patch) -
           try { window.setBounds(b); if (saved.maximized) window.maximize(); wlog("applied " + JSON.stringify(b) + " maximized=" + !!saved.maximized); } catch (e) { wlog("apply err " + (e && e.message)); }
         };
         apply();
+        // Восстановление страницы (config: "restore-page", по умолчанию true):
+        // после готовности рендерера (desktop:application:ready — фронтенд
+        // сам подаёт этот сигнал при старте) отправляем deeplink с сохранённой
+        // страницей — тот же канал, которым пользуются доп. окна. На «домашней»
+        // (pu === "/") не навигируем — окно и так открывается на ней.
+        try {
+          let rcfg = {};
+          try { rcfg = JSON.parse(wfs.readFileSync("${SLOP_DIR_FWD}/config.json", "utf8")); } catch (e) {}
+          const savedUrl = (saved && typeof saved.url === "string") ? saved.url : "";
+          if (rcfg["restore-page"] !== false && savedUrl) {
+            let pu = "";
+            try { const u = new URL(savedUrl); if (u.protocol === "music-application:") pu = u.pathname + u.search; } catch (e) {}
+            if (pu && pu !== "/" && pu !== "") {
+              let fired = false;
+              const onReady = (event) => {
+                try {
+                  if (fired || event.sender !== window.webContents) return;
+                  fired = true;
+                  const el = require("electron");
+                  el.ipcMain.removeListener("desktop:application:ready", onReady);
+                  window.webContents.send("desktop:navigation:open-deeplink", pu);
+                  wlog("page restored -> " + pu);
+                } catch (e) { wlog("restore err " + (e && e.message)); }
+              };
+              require("electron").ipcMain.on("desktop:application:ready", onReady);
+              wlog("page restore armed for " + pu);
+            }
+          }
+        } catch (e) { wlog("restore hook err " + (e && e.message)); }
         let lastKey = "";
         const save = () => {
           try {
+            if (window.isDestroyed()) return;
             const bounds = (window.isMaximized() && typeof window.getNormalBounds === "function") ? window.getNormalBounds() : window.getBounds();
-            const key = JSON.stringify({ bounds: bounds, maximized: window.isMaximized() });
+            // Текущая страница (SPA-навигация видна через getURL) — для
+            // восстановления после перезапуска (см. restore-page ниже).
+            const url = (typeof window.webContents.getURL === "function" && !window.webContents.isDestroyed()) ? window.webContents.getURL() : "";
+            const key = JSON.stringify({ bounds: bounds, maximized: window.isMaximized(), url: url });
             if (key === lastKey) return;
             lastKey = key;
-            wfs.writeFileSync(statePath, JSON.stringify({ bounds: bounds, maximized: window.isMaximized(), t: Date.now() }));
+            wfs.writeFileSync(statePath, JSON.stringify({ bounds: bounds, maximized: window.isMaximized(), url: url, t: Date.now() }));
           } catch (e) { wlog("save err " + (e && e.message)); }
         };
         // moved/resized могут не срабатывать на программное перемещение —
@@ -924,11 +959,10 @@ function main() {
   info('app dir: ' + APP_DIR);
   info('exe:     ' + EXE_PATH);
 
-  // config.json: удалённый пользователем восстанавливается из заводского шаблона
-  const DEFAULT_CFG_PATH = path.join(SLOP_DIR, 'config.default.json');
+  // config.json: удалённый пользователем восстанавливается из заводского шаблона,
+  // вшитого в этот скрипт (отдельного файла-шаблона в папке проекта нет)
   const LIVE_CFG_PATH = path.join(SLOP_DIR, 'config.json');
-  if (!fs.existsSync(DEFAULT_CFG_PATH)) { fs.writeFileSync(DEFAULT_CFG_PATH, DEFAULT_CONFIG_JSON, 'utf8'); info('заводской шаблон конфига создан: ' + DEFAULT_CFG_PATH); }
-  if (!fs.existsSync(LIVE_CFG_PATH)) { fs.copyFileSync(DEFAULT_CFG_PATH, LIVE_CFG_PATH); info('config.json восстановлен из шаблона'); }
+  if (!fs.existsSync(LIVE_CFG_PATH)) { fs.writeFileSync(LIVE_CFG_PATH, DEFAULT_CONFIG_JSON, 'utf8'); info('config.json создан из заводского шаблона (вшит в скрипт)'); }
 
   const asarBuf = fs.readFileSync(ASAR_PATH);
   const { header } = parseAsar(asarBuf);
