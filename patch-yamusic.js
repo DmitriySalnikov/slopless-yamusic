@@ -105,6 +105,14 @@ const NAV_FIX_CSS =
   // него поверх контента рисуется оверлейный (OVERLAY_SCROLLBAR_JS)
   'html, body { scrollbar-width: none !important; }' +
   'html::-webkit-scrollbar, body::-webkit-scrollbar { width: 0 !important; height: 0 !important; }' +
+  // в высоких узких окнах шапка полноэкранного плеера поднимается в зону
+  // кнопок окна (TitleBar_root, 32 px). Модалка центрируется инлайновым
+  // transform: translate(-50%, -50%), поэтому top/height ломали центровку:
+  // сдвигаем margin-top'ом и ужимаем высоту на те же 32 px (низ остаётся у
+  // края окна, transform/анимация не трогаются). В низких окнах (<= 479 px)
+  // штатное положение не трогаем.
+  '@media (max-width: 799.98px) and (min-height: 480px) {' +
+  '[data-test-id="MOBILE_FULLSCREEN_PLAYER_MODAL"] { margin-top: 16px !important; height: calc(100% - 32px) !important; }' +
   '}';
 
 // Оверлейный скроллбар для узкой раскладки: полупрозрачная серая скруглённая
@@ -146,6 +154,49 @@ const OVERLAY_SCROLLBAR_JS = '(function(){' +
   'window.addEventListener("pointermove", function(e){ if (!drag) return; var m = metrics(); var track = m.ch - topOff() - 6; var h = parseFloat(thumb.style.height) || 40; var y = Math.max(0, Math.min(track - h, drag.t0 + (e.clientY - drag.y0))); thumb.style.top = y + "px"; window.scrollTo(0, (y / (track - h)) * (m.sh - m.ch)); });' +
   'window.addEventListener("pointerup", function(){ drag = null; });' +
   'update();' +
+'})();';
+
+// Громкость в мобильной раскладке: в ней регулятора нет ни в панели, ни в
+// полноэкранном плеере (есть только в десктопной раскладке, CHANGE_VOLUME_*).
+// Живой ручкой остаются глобальные шорткаты приложения (ArrowUp/Down, шаг 0.1,
+// значение пишется в localStorage ymPlayerVolume). Виджет: кнопка-динамик над
+// мобильной панелью + вертикальный слайдер, который «дожимает» нужную
+// громкость серией этих шорткатов. Показывается только в узком окне.
+const VOLUME_INJECTION_JS = '(function(){' +
+  'if (window.__sloplessVol) return; window.__sloplessVol = true;' +
+  'var narrowMq = window.matchMedia("(max-width: 799.98px)");' +
+  'var cur = function(){ try { return JSON.parse(localStorage.getItem("ymPlayerVolume")).value; } catch (e) { return 0; } };' +
+  'var btn = document.createElement("button");' +
+  'btn.title = "Громкость";' +
+  'btn.style.cssText = "position:fixed;right:12px;z-index:2147483646;width:28px;height:28px;border:0;border-radius:50%;background:rgba(30,30,30,.72);color:#ddd;cursor:pointer;display:none;align-items:center;justify-content:center;padding:0;";' +
+  'btn.innerHTML = "<svg width=\\"16\\" height=\\"16\\" viewBox=\\"0 0 16 16\\" fill=\\"currentColor\\"><path d=\\"M8 2.5L4.8 5.5H2.5v5h2.3L8 13.5v-11z\\"/><path d=\\"M10.6 5.6c1 1.3 1 3.5 0 4.8\\" stroke=\\"currentColor\\" stroke-width=\\"1.2\\" fill=\\"none\\"/></svg>";' +
+  'var pop = document.createElement("div");' +
+  'pop.style.cssText = "position:fixed;right:12px;z-index:2147483646;display:none;padding:6px 0;background:rgba(30,30,30,.85);border-radius:14px;";' +
+  'var sl = document.createElement("input");' +
+  'sl.type = "range"; sl.min = "0"; sl.max = "100"; sl.step = "2.5";' +
+  'sl.style.cssText = "writing-mode:vertical-lr;direction:rtl;height:120px;width:28px;background:transparent;display:block;margin:0 auto;";' +
+  'pop.appendChild(sl);' +
+  'document.body.appendChild(btn); document.body.appendChild(pop);' +
+  'function place(){ var w = document.querySelector("[class*=compositePlayerBar]"); var top = w ? Math.max(40, Math.round(w.getBoundingClientRect().top) - 40) : window.innerHeight - 150; btn.style.top = top + "px"; pop.style.top = Math.max(4, top - 132) + "px"; }' +
+  'var target = 0, showTimer = 0, hideTimer = 0, sticky = false;' +
+  'function showPop(){ clearTimeout(hideTimer); sl.value = String(Math.round(target * 100)); place(); pop.style.display = "block"; }' +
+  'function hidePop(){ pop.style.display = "none"; }' +
+  // серию шорткатов к целевому значению; sl.value во время тиков НЕ трогаем
+  // (иначе слайдер дёргается под пальцем пользователя)
+  // квант громкости — 0.1 (шорткаты приложения); дробные дельты (колесо ±0.05,
+  // шаг слайдера 2.5%) накапливаются: шорткаты уходят только при дельте >= 0.1
+  'function applyTo(t){ t = Math.max(0, Math.min(1, t)); var d = t - cur(); var steps = Math.abs(d) >= 0.1 - 1e-9 ? Math.round(d / 0.1) : 0; target = t; if (!steps) return; var i = 0; var tick = function(){ if (i >= Math.abs(steps)) return; var key = steps > 0 ? "ArrowUp" : "ArrowDown"; var e = new KeyboardEvent("keydown", { key: key, code: key, bubbles: true, cancelable: true }); document.dispatchEvent(e); window.dispatchEvent(e); i++; setTimeout(tick, 60); }; tick(); }' +
+  'sl.addEventListener("input", function(){ applyTo(parseInt(sl.value, 10) / 100); });' +
+  'function onWheel(e){ e.preventDefault(); applyTo(target + (e.deltaY < 0 ? 0.05 : -0.05)); sl.value = String(Math.round(target * 100)); }' +
+  'btn.addEventListener("wheel", onWheel, { passive: false });' +
+  'pop.addEventListener("wheel", onWheel, { passive: false });' +
+  // наведение на значок: шкала появляется с небольшой задержкой и гаснет с задержкой
+  'btn.addEventListener("mouseenter", function(){ clearTimeout(showTimer); showTimer = setTimeout(function(){ if (!sticky) { target = cur(); showPop(); } }, 300); });' +
+  'pop.addEventListener("mouseenter", function(){ clearTimeout(hideTimer); });' +
+  'btn.addEventListener("mouseleave", function(){ clearTimeout(showTimer); if (!sticky) { hideTimer = setTimeout(hidePop, 400); } });' +
+  'pop.addEventListener("mouseleave", function(){ if (!sticky) { hideTimer = setTimeout(hidePop, 400); } });' +
+  'btn.addEventListener("click", function(){ sticky = !sticky; clearTimeout(showTimer); clearTimeout(hideTimer); if (sticky) { target = cur(); showPop(); } else { hidePop(); } });' +
+  'setInterval(function(){ var narrow = narrowMq.matches; var w = document.querySelector("[class*=compositePlayerBar]"); var show = narrow && !!w; btn.style.display = show ? "flex" : "none"; if (!show) { pop.style.display = "none"; } else { place(); } }, 500);' +
 '})();';
 
 // Удаление аналитики: iframe тегов-счётчиков (tag-sandbox: gtag/ttq/ytm) на
@@ -192,6 +243,8 @@ const INJECTION = [
   '        if (icfg["disable-intro"] !== false) wc.insertCSS(' + JSON.stringify(SPLASH_CSS) + ').catch(() => {});',
   '        wc.insertCSS(' + JSON.stringify(NAV_FIX_CSS) + ').catch(() => {});',
   '        try { wc.executeJavaScript("window.__sloplessIsMain=" + (globalThis.__sloplessMainWC === wc) + "; " + ' + JSON.stringify(OVERLAY_SCROLLBAR_JS) + ').catch(() => {}); } catch (e) {}',
+  '        wc.executeJavaScript(' + JSON.stringify(VOLUME_INJECTION_JS) + ').catch(() => {});',
+
   '        if (icfg["disable-analytics"] !== false) wc.executeJavaScript(' + JSON.stringify(REMOVE_ANALYTICS_JS) + ').catch(() => {});',
   '      } catch (e) {}',
   '    });',
@@ -271,6 +324,31 @@ const WINSTATE_INJECTION = `  // --- window state persistence (Slopless patch) -
                   el.ipcMain.removeListener("desktop:application:ready", onReady);
                   window.webContents.send("desktop:navigation:open-deeplink", pu);
                   wlog("page restored -> " + pu);
+                  // Страх-страховка: на холодном старте к ready сессия может быть
+                  // ещё не готова и страница запросит пустую оболочку. Через 2.5 c
+                  // смотрим innerText и число data-test-id: если оболочка пуста —
+                  // форсируем ремаунт ("/" затем целевая), данные перезапросятся.
+                  let tries = 0;
+                  const retry = () => {
+                    tries++;
+                    if (window.isDestroyed() || tries > 4) return;
+                    window.webContents.executeJavaScript("JSON.stringify({ t: document.body ? document.body.innerText.trim().length : 0, d: document.querySelectorAll('[data-test-id]').length })")
+                      .then((raw) => {
+                        if (window.isDestroyed()) return;
+                        let n = {};
+                        try { n = JSON.parse(raw); } catch (e) {}
+                        if (n.t > 0 && n.t < 500 && n.d < 150) {
+                          wlog("page blank (t=" + n.t + " d=" + n.d + "), remount via / + deeplink");
+                          window.webContents.send("desktop:navigation:open-deeplink", "/");
+                          setTimeout(() => {
+                            try { if (!window.isDestroyed()) window.webContents.send("desktop:navigation:open-deeplink", pu); } catch (e) {}
+                          }, 1200);
+                        }
+                        setTimeout(retry, 2500);
+                      })
+                      .catch(() => {});
+                  };
+                  setTimeout(retry, 2500);
                 } catch (e) { wlog("restore err " + (e && e.message)); }
               };
               require("electron").ipcMain.on("desktop:application:ready", onReady);
