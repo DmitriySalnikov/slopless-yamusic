@@ -299,7 +299,7 @@ const MULTIWINDOW_INJECTION = `  // --- multi-window: middle-click / context-men
           if (!isAppUrl(targetUrl)) { mwlog("reject non-app " + targetUrl); return; }
           const u = new URL(targetUrl);
           const pathname = u.pathname + u.search;
-          const nw = new ELEW.BrowserWindow({ width: 1024, height: 720, minWidth: 640, minHeight: 480, frame: true, show: false, webPreferences: WEBPREFS });
+          const nw = new ELEW.BrowserWindow({ width: 1024, height: 720, minWidth: 400, minHeight: 400, frame: true, show: false, webPreferences: WEBPREFS });
           (globalThis.__sloplessTrustedWC = globalThis.__sloplessTrustedWC || new Set()).add(nw.webContents);
           // Оформление доп. окна: без веб-TitleBar + обводка и бейдж «доп. окно».
           // insertCSS переживает SPA-навигацию; dom-ready повторит внедрение
@@ -990,6 +990,14 @@ function main() {
   if (indexSrc.indexOf(WC_OLD, wcPos + 1) !== -1) die('якорь WINDOW_CLOSE найден более одного раза — версия несовместима, см. README');
   indexSrc = indexSrc.replace(WC_OLD, WC_NEW);
   info('index.js: хендлер WINDOW_CLOSE роутится на окно-сентдер');
+  // Минимальный размер главного окна 768x650 -> 400x400
+  const MS_OLD = '    minWidth: 768,\n    minHeight: 650,';
+  const MS_NEW = '    minWidth: 400,\n    minHeight: 400,';
+  const msPos = indexSrc.indexOf(MS_OLD);
+  if (msPos === -1) die('якорь minWidth/minHeight не найден — версия несовместима, см. README');
+  if (indexSrc.indexOf(MS_OLD, msPos + 1) !== -1) die('якорь minWidth/minHeight найден более одного раза — версия несовместима, см. README');
+  indexSrc = indexSrc.replace(MS_OLD, MS_NEW);
+  info('index.js: минимальный размер главного окна 400x400');
   indexSrc = patchIpcTrust(indexSrc);
   const patchedIndexBuf = Buffer.from(indexSrc, 'utf8');
 
