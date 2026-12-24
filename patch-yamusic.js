@@ -84,6 +84,70 @@ const SPLASH_CSS = 'div:has(> video source[src*="splash_screen"]) { display: non
   'div:has(> svg[class*="MainSuspenseLoader"]) { display: none !important; }' +
   'svg[class*="MainSuspenseLoader"] { display: none !important; }';
 
+// Фикс нижней панели (плеер + мобильное меню) в узких окнах (< 800px —
+// мобильная раскладка). На «домашней» и «Мое волна» приложение кладёт обёртку
+// compositePlayerBar в position:absolute внутри root на 32px выше вьюпорта
+// (веб-шапка под кастомной рамкой) — панель срезается экраном (root
+// overflow:hidden, прокрутки нет); на остальных страницах обёртка fixed.
+// Прибиваем обёртку к низу вьюпорта — плеер и NAVBAR складываются в ней
+// нативно (fixed у NAVBAR не ставим: вырывая его из потока, получаем наложение
+// меню на плеер). Заодно возвращаем скролл документа: в узкой раскладке
+// приложение прячет overflow у body (внутренний скроллер не clipped), поэтому
+// колесо не скроллит ничего; html/body снова auto. TitleBar_root фиксируем
+// сверху, чтобы не уплывал с контентом. При >= 800px десктопная раскладка —
+// CSS инертен (у неё внутренний скроллер свой).
+const NAV_FIX_CSS =
+  '@media (max-width: 799.98px) {' +
+  '[class*="compositePlayerBar"] { position: fixed !important; left: 0 !important; right: 0 !important; bottom: 0 !important; top: auto !important; }' +
+  'html, body { overflow-y: auto !important; height: auto !important; }' +
+  '[class*="TitleBar_root"] { position: fixed !important; top: 0 !important; left: 0 !important; right: 0 !important; z-index: 2147483640 !important; }' +
+  // нативный скроллбар прячем (он резервирует колонку под контентом); вместо
+  // него поверх контента рисуется оверлейный (OVERLAY_SCROLLBAR_JS)
+  'html, body { scrollbar-width: none !important; }' +
+  'html::-webkit-scrollbar, body::-webkit-scrollbar { width: 0 !important; height: 0 !important; }' +
+  '}';
+
+// Оверлейный скроллбар для узкой раскладки: полупрозрачная серая скруглённая
+// полоска поверх контента (position:fixed, pointer-events на thumb только у
+// него — страница кликабельна под всей остальностью), не резервирует ширину.
+// Живёт на document.documentElement, переживает SPA-навигацию; виден только
+// при (max-width: 799.98px) и когда документ реально скроллится; поддерживается
+// перетаскивание thumb. Идемпотентен (__sloplessOsb).
+const OVERLAY_SCROLLBAR_JS = '(function(){' +
+  'if (window.__sloplessOsb) return; window.__sloplessOsb = true;' +
+  'var narrowMq = window.matchMedia("(max-width: 799.98px)");' +
+  // в главном окне полоска начинается под кнопками рамки окна (низ
+  // TitleBar_root + 4px); в доп. окнах — как раньше (6px)
+  'var topOff = function(){ if (window.__sloplessIsMain !== true) return 6; var tb = document.querySelector("[class*=TitleBar_root]"); if (tb && getComputedStyle(tb).display !== "none") { var r = tb.getBoundingClientRect(); if (r.bottom > 0) return Math.round(r.bottom) + 4; } return 6; };' +
+  'var bar = document.createElement("div");' +
+  'bar.style.cssText = "position:fixed;top:6px;bottom:6px;right:3px;width:6px;z-index:2147483647;pointer-events:none;opacity:0;transition:opacity .2s;";' +
+  'var thumb = document.createElement("div");' +
+  'thumb.style.cssText = "position:absolute;left:0;right:0;top:0;height:40px;background:rgba(158,158,158,.55);border-radius:3px;pointer-events:auto;cursor:pointer;";' +
+  'bar.appendChild(thumb);' +
+  '(document.documentElement || document.body).appendChild(bar);' +
+  'function metrics(){ var de = document.documentElement; var sh = Math.max(de.scrollHeight, document.body ? document.body.scrollHeight : 0); return { sh: sh, ch: window.innerHeight, st: window.scrollY || de.scrollTop || 0 }; }' +
+  'function update(){' +
+  '  if (!narrowMq.matches) { bar.style.opacity = "0"; return; }' +
+  '  var m = metrics();' +
+  '  if (m.sh <= m.ch + 4) { bar.style.opacity = "0"; return; }' +
+  '  bar.style.opacity = "1";' +
+  '  var t = topOff();' +
+  '  bar.style.top = t + "px";' +
+  '  var track = m.ch - t - 6;' +
+  '  var h = Math.max(track * (m.ch / m.sh), 24);' +
+  '  var y = (track - h) * (m.st / (m.sh - m.ch));' +
+  '  thumb.style.height = h + "px"; thumb.style.top = y + "px";' +
+  '}' +
+  'window.addEventListener("scroll", update, { passive: true });' +
+  'window.addEventListener("resize", update);' +
+  'setInterval(update, 500);' +
+  'var drag = null;' +
+  'thumb.addEventListener("pointerdown", function(e){ drag = { y0: e.clientY, t0: parseFloat(thumb.style.top) || 0 }; try { thumb.setPointerCapture(e.pointerId); } catch (x) {} e.preventDefault(); });' +
+  'window.addEventListener("pointermove", function(e){ if (!drag) return; var m = metrics(); var track = m.ch - topOff() - 6; var h = parseFloat(thumb.style.height) || 40; var y = Math.max(0, Math.min(track - h, drag.t0 + (e.clientY - drag.y0))); thumb.style.top = y + "px"; window.scrollTo(0, (y / (track - h)) * (m.sh - m.ch)); });' +
+  'window.addEventListener("pointerup", function(){ drag = null; });' +
+  'update();' +
+'})();';
+
 // Удаление аналитики: iframe тегов-счётчиков (tag-sandbox: gtag/ttq/ytm) на
 // yastatic-net.ru. Удаляем на двух уровнях: (1) блокировка запросов через
 // session.webRequest в main-процессе; (2) удаление самих iframe из DOM +
@@ -116,6 +180,7 @@ const INJECTION = [
   '    wc.__sloplessHooked = true;',
   '    if (!globalThis.__sloplessFirstHook) {',
   '      globalThis.__sloplessFirstHook = true;',
+  '      globalThis.__sloplessMainWC = wc;',
   '      try { require("node:fs").writeFileSync("' + TRACE_LOG.replace(/\\/g, '\\\\') + '", "registered " + new Date().toISOString() + "\\n"); } catch (e) {}',
   '    } else {',
   '      try { require("node:fs").appendFileSync("' + TRACE_LOG.replace(/\\/g, '\\\\') + '", new Date().toISOString() + " hooked extra window\\n"); } catch (e) {}',
@@ -125,6 +190,8 @@ const INJECTION = [
   '        let icfg = {};',
   '        try { icfg = JSON.parse(require("node:fs").readFileSync("' + SLOP_DIR.replace(/\\/g, '\\\\') + '\\\\config.json", "utf8")); } catch (e) {}',
   '        if (icfg["disable-intro"] !== false) wc.insertCSS(' + JSON.stringify(SPLASH_CSS) + ').catch(() => {});',
+  '        wc.insertCSS(' + JSON.stringify(NAV_FIX_CSS) + ').catch(() => {});',
+  '        try { wc.executeJavaScript("window.__sloplessIsMain=" + (globalThis.__sloplessMainWC === wc) + "; " + ' + JSON.stringify(OVERLAY_SCROLLBAR_JS) + ').catch(() => {}); } catch (e) {}',
   '        if (icfg["disable-analytics"] !== false) wc.executeJavaScript(' + JSON.stringify(REMOVE_ANALYTICS_JS) + ').catch(() => {});',
   '      } catch (e) {}',
   '    });',
