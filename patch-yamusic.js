@@ -199,6 +199,34 @@ const VOLUME_INJECTION_JS = '(function(){' +
   'setInterval(function(){ var narrow = narrowMq.matches; var w = document.querySelector("[class*=compositePlayerBar]"); var show = narrow && !!w; btn.style.display = show ? "flex" : "none"; if (!show) { pop.style.display = "none"; } else { place(); } }, 500);' +
 '})();';
 
+// Кнопка рабочих режимов окна (только главное окно): пилюля слева в кастомной
+// рамке (напротив кнопок окна), цвет по режиму, подпись «Режим N». Клик —
+// fetch /switch на локальный мост main-процесса (см. WINSTATE_INJECTION),
+// ответ содержит новый режим — перекрашиваем. При загрузке читаем /state.
+const WINMODE_BUTTON_JS = '(function(){' +
+  'if (window.__sloplessIsMain !== true) return;' +
+  'if (window.__sloplessWinMode) return; window.__sloplessWinMode = true;' +
+  'var WM = "http://127.0.0.1:39418/";' +
+  'var T = "t=slopless-winmode-1";' +
+  'var btn = document.createElement("button");' +
+  'btn.setAttribute("data-slopless-winmode", "1");' +
+  // no-drag обязателен: Electron-овский drag-регион TitleBar_root перехватывает
+  // клики в своей полосе независимо от z-index поверхевших элементов; штатный
+  // способ — вложить интерактивный элемент с no-drag ВНУТРЬ drag-региона.
+  // До появления TitleBar_root (React рендерит позже dom-ready) кнопка живёт
+  // как fixed-оверлей, затем переезжает внутрь рамки; React-ре-рендеры не
+  // выкидывают её (страховка — проверка parentElement в том же интервале).
+  'btn.style.cssText = "position:fixed;left:6px;top:4px;z-index:2147483646;height:24px;padding:0 10px;border:1px solid rgba(255,255,255,.3);border-radius:12px;font:11px/24px system-ui,sans-serif;color:#fff;cursor:pointer;-webkit-app-region:no-drag;";' +
+  'var attach = function(){ var tb = document.querySelector("[class*=TitleBar_root]"); if (tb && tb !== btn.parentElement) { tb.appendChild(btn); btn.style.position = "absolute"; return true; } return false; };' +
+  'function paint(m){ btn.textContent = "Режим " + m; btn.style.background = m === 2 ? "rgba(70,150,100,.8)" : "rgba(70,110,190,.8)"; }' +
+  'function refresh(){ fetch(WM + "state?" + T).then(function(r){ return r.json(); }).then(function(j){ paint(j.mode); }).catch(function(){}); }' +
+  'btn.addEventListener("click", function(){ fetch(WM + "switch?" + T).then(function(r){ return r.json(); }).then(function(j){ paint(j.mode); }).catch(function(){}); });' +
+  'document.documentElement.appendChild(btn);' +
+  'setInterval(function(){ attach(); }, 500);' +
+  'paint(1);' +
+  'refresh();' +
+'})();';
+
 // Удаление аналитики: iframe тегов-счётчиков (tag-sandbox: gtag/ttq/ytm) на
 // yastatic-net.ru. Удаляем на двух уровнях: (1) блокировка запросов через
 // session.webRequest в main-процессе; (2) удаление самих iframe из DOM +
@@ -244,6 +272,7 @@ const INJECTION = [
   '        wc.insertCSS(' + JSON.stringify(NAV_FIX_CSS) + ').catch(() => {});',
   '        try { wc.executeJavaScript("window.__sloplessIsMain=" + (globalThis.__sloplessMainWC === wc) + "; " + ' + JSON.stringify(OVERLAY_SCROLLBAR_JS) + ').catch(() => {}); } catch (e) {}',
   '        wc.executeJavaScript(' + JSON.stringify(VOLUME_INJECTION_JS) + ').catch(() => {});',
+  '        wc.executeJavaScript(' + JSON.stringify(WINMODE_BUTTON_JS) + ').catch(() => {});',
 
   '        if (icfg["disable-analytics"] !== false) wc.executeJavaScript(' + JSON.stringify(REMOVE_ANALYTICS_JS) + ').catch(() => {});',
   '      } catch (e) {}',
@@ -289,9 +318,17 @@ const WINSTATE_INJECTION = `  // --- window state persistence (Slopless patch) -
         const wlog = (m) => { try { wfs.appendFileSync("${TRACE_LOG_FWD}", new Date().toISOString() + " winstate " + m + "\\n"); } catch (e) {} };
         let saved = null;
         try { saved = JSON.parse(wfs.readFileSync(statePath, "utf8")); } catch (e) {}
+        // Миграция старого плоского формата в режимы: { activeMode, modes: {1|2: {...}} }
+        if (saved && saved.bounds && !saved.modes) {
+          saved = { activeMode: 1, modes: { "1": saved } };
+          try { wfs.writeFileSync(statePath, JSON.stringify(saved)); } catch (e) {}
+        }
+        const activeNo = () => (saved && saved.activeMode === 2 ? 2 : 1);
+        const modeOf = () => (saved && saved.modes && saved.modes[String(activeNo())]) || null;
         const apply = () => {
-          if (!saved || !saved.bounds) { wlog("no saved state"); return; }
-          const b = saved.bounds;
+          const st0 = modeOf();
+          if (!st0 || !st0.bounds) { wlog("no saved state"); return; }
+          const b = st0.bounds;
           if (!(b.width > 0 && b.height > 0)) { wlog("bad bounds"); return; }
           try {
             const wa = require("electron").screen.getDisplayMatching(b).workArea;
@@ -299,7 +336,7 @@ const WINSTATE_INJECTION = `  // --- window state persistence (Slopless patch) -
             const iy = Math.max(b.y, wa.y) < Math.min(b.y + b.height, wa.y + wa.height);
             if (!ix || !iy) { wlog("off-screen, skip"); return; }
           } catch (e) {}
-          try { window.setBounds(b); if (saved.maximized) window.maximize(); wlog("applied " + JSON.stringify(b) + " maximized=" + !!saved.maximized); } catch (e) { wlog("apply err " + (e && e.message)); }
+          try { window.setBounds(b); if (st0.maximized) window.maximize(); wlog("applied " + JSON.stringify(b) + " maximized=" + !!st0.maximized); } catch (e) { wlog("apply err " + (e && e.message)); }
         };
         apply();
         // Восстановление страницы (config: "restore-page", по умолчанию true):
@@ -310,7 +347,8 @@ const WINSTATE_INJECTION = `  // --- window state persistence (Slopless patch) -
         try {
           let rcfg = {};
           try { rcfg = JSON.parse(wfs.readFileSync("${SLOP_DIR_FWD}/config.json", "utf8")); } catch (e) {}
-          const savedUrl = (saved && typeof saved.url === "string") ? saved.url : "";
+          const stUrl = modeOf();
+          const savedUrl = (stUrl && typeof stUrl.url === "string") ? stUrl.url : "";
           if (rcfg["restore-page"] !== false && savedUrl) {
             let pu = "";
             try { const u = new URL(savedUrl); if (u.protocol === "music-application:") pu = u.pathname + u.search; } catch (e) {}
@@ -357,6 +395,7 @@ const WINSTATE_INJECTION = `  // --- window state persistence (Slopless patch) -
           }
         } catch (e) { wlog("restore hook err " + (e && e.message)); }
         let lastKey = "";
+        const writeState = () => { wfs.writeFileSync(statePath, JSON.stringify(saved)); };
         const save = () => {
           try {
             if (window.isDestroyed()) return;
@@ -364,12 +403,68 @@ const WINSTATE_INJECTION = `  // --- window state persistence (Slopless patch) -
             // Текущая страница (SPA-навигация видна через getURL) — для
             // восстановления после перезапуска (см. restore-page ниже).
             const url = (typeof window.webContents.getURL === "function" && !window.webContents.isDestroyed()) ? window.webContents.getURL() : "";
-            const key = JSON.stringify({ bounds: bounds, maximized: window.isMaximized(), url: url });
+            const max = window.isMaximized();
+            const key = activeNo() + "|" + JSON.stringify({ bounds: bounds, maximized: max, url: url });
             if (key === lastKey) return;
             lastKey = key;
-            wfs.writeFileSync(statePath, JSON.stringify({ bounds: bounds, maximized: window.isMaximized(), url: url, t: Date.now() }));
+            if (!saved || !saved.modes) saved = { activeMode: 1, modes: {} };
+            saved.modes[String(activeNo())] = { bounds: bounds, maximized: max, url: url, t: Date.now() };
+            writeState();
           } catch (e) { wlog("save err " + (e && e.message)); }
         };
+        // Два рабочих режима главного окна (кнопка слева в рамке, только в
+        // главном окне): локальный HTTP-мост из рендерера (CSP позволяет
+        // fetch на 127.0.0.1), токен в пути. /switch: сохранить текущий режим,
+        // переключиться на другой, применить его bounds/maximized и страницу
+        // (deeplink). Порт/токен фиксированы, сервер только на 127.0.0.1.
+        const WM_PORT = 39418;
+        const WM_TOKEN = "t=slopless-winmode-1";
+        try {
+          const http = require("node:http");
+          const applyMode = (st) => {
+            if (!st || !st.bounds) return;
+            try {
+              const wa = require("electron").screen.getDisplayMatching(st.bounds).workArea;
+              const ix = Math.max(st.bounds.x, wa.x) < Math.min(st.bounds.x + st.bounds.width, wa.x + wa.width);
+              const iy = Math.max(st.bounds.y, wa.y) < Math.min(st.bounds.y + st.bounds.height, wa.y + wa.height);
+              if (!ix || !iy) return;
+              if (window.isMaximized()) window.unmaximize();
+              window.setBounds(st.bounds);
+              if (st.maximized) window.maximize();
+            } catch (e) { wlog("applyMode err " + (e && e.message)); }
+          };
+          const srv = http.createServer((req, res) => {
+            res.setHeader("Access-Control-Allow-Origin", "*");
+            res.setHeader("Content-Type", "application/json");
+            const u = req.url || "";
+            if (u.indexOf(WM_TOKEN) === -1) { res.statusCode = 403; res.end("{}"); return; }
+            if (u.indexOf("/switch") !== -1) {
+              try {
+                save();
+                if (!saved || !saved.modes) saved = { activeMode: 1, modes: {} };
+                saved.activeMode = activeNo() === 1 ? 2 : 1;
+                lastKey = "";
+                const st = saved.modes[String(activeNo())];
+                applyMode(st);
+                if (st && typeof st.url === "string" && !window.webContents.isDestroyed()) {
+                  let pu = "";
+                  try { const uu = new URL(st.url); if (uu.protocol === "music-application:") pu = uu.pathname + uu.search; } catch (e) {}
+                  let curPu = "";
+                  try { const cu = new URL(window.webContents.getURL()); curPu = cu.pathname + cu.search; } catch (e) {}
+                  if (pu && pu !== curPu) { window.webContents.send("desktop:navigation:open-deeplink", pu); wlog("winmode page -> " + pu); }
+                }
+                writeState();
+                wlog("winmode switch -> " + activeNo());
+                res.end(JSON.stringify({ mode: activeNo() }));
+              } catch (e) { wlog("winmode switch err " + (e && e.message)); res.end(JSON.stringify({ mode: activeNo() })); }
+            } else {
+              res.end(JSON.stringify({ mode: activeNo() }));
+            }
+          });
+          srv.on("error", (e) => wlog("winmode srv err " + (e && e.message)));
+          srv.listen(WM_PORT, "127.0.0.1");
+          wlog("winmode bridge on 127.0.0.1:" + WM_PORT);
+        } catch (e) { wlog("winmode bridge err " + (e && e.message)); }
         // moved/resized могут не срабатывать на программное перемещение —
         // поэтому дополнительно blur + периодическое сохранение (только при изменении).
         window.on("moved", save);
@@ -1089,6 +1184,61 @@ function patchExeBuf(exeBuf, headerSha) {
 const IPC_TRUST_FIND = '!window.isDestroyed() && !window.webContents.isDestroyed() && event.sender === window.webContents && senderFrame && !senderFrame.isDestroyed() && senderFrame === window.webContents.mainFrame && classifyRendererUrl(senderFrame.url) === expectedProfile';
 const IPC_TRUST_REPLACE = '!window.isDestroyed() && !window.webContents.isDestroyed() && (event.sender === window.webContents || (globalThis.__sloplessTrustedWC && globalThis.__sloplessTrustedWC.has(event.sender))) && senderFrame && !senderFrame.isDestroyed() && (senderFrame === window.webContents.mainFrame || (globalThis.__sloplessTrustedWC && globalThis.__sloplessTrustedWC.has(event.sender))) && classifyRendererUrl(senderFrame.url) === expectedProfile';
 
+// Якоря точечных правок index.js (на уровне модуля — нужны и в toVanilla для
+// ре-патча поверх уже пропатченного asar):
+const CW_OLD = 'const closeWindow = (window) => {\n' +
+  '  if ([Platform.WINDOWS, Platform.LINUX].includes(devicePlatform)) {\n' +
+  '    if (state.player.isPlaying) {';
+const CW_NEW = 'const closeWindow = (window) => {\n' +
+  '  if (globalThis.__sloplessTrustedWC && globalThis.__sloplessTrustedWC.has(window.webContents)) {\n' +
+  '    window.close();\n' +
+  '    return;\n' +
+  '  }\n' +
+  '  if ([Platform.WINDOWS, Platform.LINUX].includes(devicePlatform)) {\n' +
+  '    if (globalThis.__sloplessMainPlaying === undefined ? state.player.isPlaying : globalThis.__sloplessMainPlaying) {';
+const WC_OLD = '  registry.registerOn(IpcChannel.WINDOW_CLOSE, RendererTrustProfile.APPLICATION, () => {\n' +
+  '    eventsLogger.info("Event received", IpcChannel.WINDOW_CLOSE);\n' +
+  '    closeWindow(window);\n' +
+  '  });';
+const WC_NEW = '  registry.registerOn(IpcChannel.WINDOW_CLOSE, RendererTrustProfile.APPLICATION, (ev) => {\n' +
+  '    eventsLogger.info("Event received", IpcChannel.WINDOW_CLOSE);\n' +
+  '    const slopCloseWin = (ev && ev.sender) ? electron.BrowserWindow.fromWebContents(ev.sender) : null;\n' +
+  '    closeWindow(slopCloseWin || window);\n' +
+  '  });';
+const MS_OLD = '    minWidth: 768,\n    minHeight: 650,';
+const MS_NEW = '    minWidth: 400,\n    minHeight: 400,';
+
+// Откат index.js к ванильному виду: убрать инъекцию и обратные замены точечных
+// правок. Нужен для ре-патча поверх уже пропатченного asar (когда backup\
+// отсутствует или устарел). Все замены — точные подстроки, идемпотентны.
+function toVanilla(src) {
+  // удаление инъекции: сначала точным совпадением с текущим INJECTION_FULL
+  // (актуальный патч), иначе структурно — от строки MARKER до конца блока
+  // MULTIWINDOW_INJECTION (стабильный хвостовой маркер + ближайшая `})();`).
+  // Это покрывает asar, пропатченные СТАРОЙ версией скрипта.
+  const ii = src.indexOf(INJECTION_FULL + '\n');
+  if (ii !== -1) {
+    src = src.slice(0, ii) + src.slice(ii + INJECTION_FULL.length + 1);
+  } else {
+    const mk = src.indexOf(MARKER);
+    if (mk !== -1) {
+      const mi = src.lastIndexOf('\n', mk) + 1;
+      const ti = src.indexOf('mwlog("multiwindow hooks installed");', mk);
+      const ei = ti !== -1 ? src.indexOf('})();', ti) : -1;
+      if (ei !== -1) {
+        let end = ei + 5;
+        if (src[end] === '\n') end++;
+        src = src.slice(0, mi) + src.slice(end);
+      }
+    }
+  }
+  src = src.split(CW_NEW).join(CW_OLD);
+  src = src.split(WC_NEW).join(WC_OLD);
+  src = src.split(MS_NEW).join(MS_OLD);
+  src = src.split(IPC_TRUST_REPLACE).join(IPC_TRUST_FIND);
+  return src;
+}
+
 function patchIpcTrust(src) {
   if (src.includes(IPC_TRUST_REPLACE)) { info('ipc-trust: уже пропатчен'); return src; }
   let cnt = 0, i = -1;
@@ -1118,10 +1268,19 @@ function main() {
   const dataStart = 8 + asarBuf.readUInt32LE(4);
   let indexSrc = asarBuf.slice(dataStart + Number(ijNode.n.offset), dataStart + Number(ijNode.n.offset) + ijNode.n.size).toString('utf8');
 
-  const already = indexSrc.includes(MARKER);
-  if (already) {
-    info('index.js уже пропатчен — вставку пропускаем');
-  } else {
+  const diskVanilla = !indexSrc.includes(MARKER);
+  if (!diskVanilla) {
+    // Ре-патч поверх себя: сначала откатываем index.js к ванильному виду
+    // (убираем инъекцию, инвертируем точечные правки), затем патчим как
+    // обычно — так обновлённый скрипт ложится и на уже пропатченный asar
+    // (когда backup\ отсутствует или устарел).
+    info('index.js уже пропатчен — откат к ванильному виду и повторная установка патча');
+    indexSrc = toVanilla(indexSrc);
+    if (indexSrc.includes(MARKER)) die('не удалось убрать инъекцию — версия несовместима, см. README');
+    if (indexSrc.indexOf(CW_OLD) === -1) die('не удалось откатить closeWindow — версия несовместима, см. README');
+    if (indexSrc.indexOf(WC_OLD) === -1) die('не удалось откатить WINDOW_CLOSE — версия несовместима, см. README');
+  }
+  {
     // якорь: ищем точное вхождение, вставляем ПОСЛЕ конца строки (отступ не важен)
     const pos = indexSrc.indexOf(ANCHOR);
     if (pos === -1) die('якорь `' + ANCHOR + '` не найден в index.js — версия несовместима, см. README');
@@ -1137,46 +1296,27 @@ function main() {
   //  * главное окно при крестике решает по зеркалу __sloplessMainPlaying
   //    (реальное состояние плеера ГЛАВНОГО окна), а не по общему
   //    state.player.isPlaying, который портится IPC-состоянием доп. окон.
-  const CW_OLD = 'const closeWindow = (window) => {\n' +
-    '  if ([Platform.WINDOWS, Platform.LINUX].includes(devicePlatform)) {\n' +
-    '    if (state.player.isPlaying) {';
-  const CW_NEW = 'const closeWindow = (window) => {\n' +
-    '  if (globalThis.__sloplessTrustedWC && globalThis.__sloplessTrustedWC.has(window.webContents)) {\n' +
-    '    window.close();\n' +
-    '    return;\n' +
-    '  }\n' +
-    '  if ([Platform.WINDOWS, Platform.LINUX].includes(devicePlatform)) {\n' +
-    '    if (globalThis.__sloplessMainPlaying === undefined ? state.player.isPlaying : globalThis.__sloplessMainPlaying) {';
   const cwPos = indexSrc.indexOf(CW_OLD);
   if (cwPos === -1) die('якорь closeWindow не найден — версия несовместима, см. README');
   if (indexSrc.indexOf(CW_OLD, cwPos + 1) !== -1) die('якорь closeWindow найден более одного раза — версия несовместима, см. README');
   indexSrc = indexSrc.replace(CW_OLD, CW_NEW);
   info('index.js: closeWindow пропатчен (зеркало плеера + destroy доп. окон)');
-  // Хендлер WINDOW_CLOSE привязан к ГЛАВНОМУ окну, а доверенным сентдером стал и
-  // доп. окно (из-за trust-патча): крестик доп. окна попадал в closeWindow(главное)
-  // и убивал приложение. Роутим хендлер на окно-сентдер через fromWebContents.
-  const WC_OLD = '  registry.registerOn(IpcChannel.WINDOW_CLOSE, RendererTrustProfile.APPLICATION, () => {\n' +
-    '    eventsLogger.info("Event received", IpcChannel.WINDOW_CLOSE);\n' +
-    '    closeWindow(window);\n' +
-    '  });';
-  const WC_NEW = '  registry.registerOn(IpcChannel.WINDOW_CLOSE, RendererTrustProfile.APPLICATION, (ev) => {\n' +
-    '    eventsLogger.info("Event received", IpcChannel.WINDOW_CLOSE);\n' +
-    '    const slopCloseWin = (ev && ev.sender) ? electron.BrowserWindow.fromWebContents(ev.sender) : null;\n' +
-    '    closeWindow(slopCloseWin || window);\n' +
-    '  });';
   const wcPos = indexSrc.indexOf(WC_OLD);
   if (wcPos === -1) die('якорь WINDOW_CLOSE не найден — версия несовместима, см. README');
   if (indexSrc.indexOf(WC_OLD, wcPos + 1) !== -1) die('якорь WINDOW_CLOSE найден более одного раза — версия несовместима, см. README');
   indexSrc = indexSrc.replace(WC_OLD, WC_NEW);
   info('index.js: хендлер WINDOW_CLOSE роутится на окно-сентдер');
-  // Минимальный размер главного окна 768x650 -> 400x400
-  const MS_OLD = '    minWidth: 768,\n    minHeight: 650,';
-  const MS_NEW = '    minWidth: 400,\n    minHeight: 400,';
+  // Минимальный размер главного окна 768x650 -> 400x400 (если у вендора уже 400 — пропускаем)
   const msPos = indexSrc.indexOf(MS_OLD);
-  if (msPos === -1) die('якорь minWidth/minHeight не найден — версия несовместима, см. README');
-  if (indexSrc.indexOf(MS_OLD, msPos + 1) !== -1) die('якорь minWidth/minHeight найден более одного раза — версия несовместима, см. README');
-  indexSrc = indexSrc.replace(MS_OLD, MS_NEW);
-  info('index.js: минимальный размер главного окна 400x400');
+  if (msPos !== -1) {
+    if (indexSrc.indexOf(MS_OLD, msPos + 1) !== -1) die('якорь minWidth/minHeight найден более одного раза — версия несовместима, см. README');
+    indexSrc = indexSrc.replace(MS_OLD, MS_NEW);
+    info('index.js: минимальный размер главного окна 400x400');
+  } else if (indexSrc.includes('minWidth: 400')) {
+    info('index.js: у вендора minWidth уже 400 — пропускаем');
+  } else {
+    die('якорь minWidth/minHeight не найден — версия несовместима, см. README');
+  }
   indexSrc = patchIpcTrust(indexSrc);
   const patchedIndexBuf = Buffer.from(indexSrc, 'utf8');
 
@@ -1196,18 +1336,23 @@ function main() {
   const exeBuf = fs.readFileSync(EXE_PATH);
   const m = exeBuf.indexOf(BLOB_MARKER);
   const cur = m !== -1 ? exeBuf.toString('ascii', m + BLOB_MARKER.length, m + BLOB_MARKER.length + 64) : null;
-  if (cur === headerSha && already) {
-    info('всё уже пропатчено — ничего не делаю');
+  if (cur === headerSha) {
+    info('exe-хэш уже соответствует — ничего не делаю');
     return;
   }
   patchExeBuf(exeBuf, headerSha);
 
-  // бэкапы оригиналов (один раз)
-  fs.mkdirSync(BACKUP_DIR, { recursive: true });
-  const asarBak = path.join(BACKUP_DIR, 'app.asar.orig');
-  const exeBak = path.join(BACKUP_DIR, path.basename(EXE_PATH) + '.orig');
-  if (!fs.existsSync(asarBak)) { fs.copyFileSync(ASAR_PATH, asarBak); info('бэкап asar: ' + asarBak); }
-  if (!fs.existsSync(exeBak)) { fs.copyFileSync(EXE_PATH, exeBak); info('бэкап exe: ' + exeBak); }
+  // бэкапы оригиналов: обновляем, только если на диске был ванильный asar
+  // (оригиналы ЭТОЙ версии; при ре-патче поверх пропатченного бэкап не трогаем)
+  if (diskVanilla) {
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+    const asarBak = path.join(BACKUP_DIR, 'app.asar.orig');
+    const exeBak = path.join(BACKUP_DIR, path.basename(EXE_PATH) + '.orig');
+    fs.copyFileSync(ASAR_PATH, asarBak); info('бэкап asar (оригинал этой версии): ' + asarBak);
+    fs.copyFileSync(EXE_PATH, exeBak); info('бэкап exe (оригинал этой версии): ' + exeBak);
+  } else {
+    info('asar на диске был пропатчен (ре-патч поверх себя) — бэкап не обновляем');
+  }
 
   // установка
   fs.writeFileSync(ASAR_PATH, out);
