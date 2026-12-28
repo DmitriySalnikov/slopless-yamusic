@@ -167,9 +167,19 @@ const VOLUME_INJECTION_JS = '(function(){' +
   'var narrowMq = window.matchMedia("(max-width: 799.98px)");' +
   'var cur = function(){ try { return JSON.parse(localStorage.getItem("ymPlayerVolume")).value; } catch (e) { return 0; } };' +
   'var btn = document.createElement("button");' +
+  'btn.setAttribute("data-slopless-vol", "1");' +
   'btn.title = "Громкость";' +
   'btn.style.cssText = "position:fixed;right:12px;z-index:2147483646;width:28px;height:28px;border:0;border-radius:50%;background:rgba(30,30,30,.72);color:#ddd;cursor:pointer;display:none;align-items:center;justify-content:center;padding:0;";' +
-  'btn.innerHTML = "<svg width=\\"16\\" height=\\"16\\" viewBox=\\"0 0 16 16\\" fill=\\"currentColor\\"><path d=\\"M8 2.5L4.8 5.5H2.5v5h2.3L8 13.5v-11z\\"/><path d=\\"M10.6 5.6c1 1.3 1 3.5 0 4.8\\" stroke=\\"currentColor\\" stroke-width=\\"1.2\\" fill=\\"none\\"/></svg>";' +
+  // две иконки: громкость (динамик + дуга) и mute (динамик + крест). Состояние
+  // mute выводится из громкости (cur()===0) — как в самом приложении (isMuted =
+  // muted || volume===0). Mute реализован ровно как нативный в приложении:
+  // запомнить текущую громкость и выставить 0; unmute — вернуть запомненную.
+  'var VOL_ICON = "<svg width=\\"16\\" height=\\"16\\" viewBox=\\"0 0 16 16\\" fill=\\"currentColor\\"><path d=\\"M8 2.5L4.8 5.5H2.5v5h2.3L8 13.5v-11z\\"/><path d=\\"M10.6 5.6c1 1.3 1 3.5 0 4.8\\" stroke=\\"currentColor\\" stroke-width=\\"1.2\\" fill=\\"none\\"/></svg>";' +
+  'var MUTE_ICON = "<svg width=\\"16\\" height=\\"16\\" viewBox=\\"0 0 16 16\\" fill=\\"currentColor\\"><path d=\\"M8 2.5L4.8 5.5H2.5v5h2.3L8 13.5v-11z\\"/><path d=\\"M10.4 6l3.2 3.6M13.6 6l-3.2 3.6\\" stroke=\\"currentColor\\" stroke-width=\\"1.3\\" fill=\\"none\\" stroke-linecap=\\"round\\"/></svg>";' +
+  'var muted = false, fadeUntil = 0;' +
+  'function setIcon(){ btn.innerHTML = muted ? MUTE_ICON : VOL_ICON; btn.title = muted ? "Включить звук" : "Громкость"; }' +
+  'try { var _v0 = JSON.parse(localStorage.getItem("ymPlayerVolume")); if (_v0 && typeof _v0.value === "number") { muted = (_v0.value === 0); } } catch (e) {}' +
+  'setIcon();' +
   'var pop = document.createElement("div");' +
   'pop.style.cssText = "position:fixed;right:12px;z-index:2147483646;display:none;padding:6px 0;background:rgba(30,30,30,.85);border-radius:14px;";' +
   'var sl = document.createElement("input");' +
@@ -178,25 +188,41 @@ const VOLUME_INJECTION_JS = '(function(){' +
   'pop.appendChild(sl);' +
   'document.body.appendChild(btn); document.body.appendChild(pop);' +
   'function place(){ var w = document.querySelector("[class*=compositePlayerBar]"); var top = w ? Math.max(40, Math.round(w.getBoundingClientRect().top) - 40) : window.innerHeight - 150; btn.style.top = top + "px"; pop.style.top = Math.max(4, top - 132) + "px"; }' +
-  'var target = 0, showTimer = 0, hideTimer = 0, sticky = false;' +
+  'var target = 0, showTimer = 0, hideTimer = 0, applyGen = 0;' +
   'function showPop(){ clearTimeout(hideTimer); sl.value = String(Math.round(target * 100)); place(); pop.style.display = "block"; }' +
   'function hidePop(){ pop.style.display = "none"; }' +
   // серию шорткатов к целевому значению; sl.value во время тиков НЕ трогаем
   // (иначе слайдер дёргается под пальцем пользователя)
   // квант громкости — 0.1 (шорткаты приложения); дробные дельты (колесо ±0.05,
   // шаг слайдера 2.5%) накапливаются: шорткаты уходят только при дельте >= 0.1
-  'function applyTo(t){ t = Math.max(0, Math.min(1, t)); var d = t - cur(); var steps = Math.abs(d) >= 0.1 - 1e-9 ? Math.round(d / 0.1) : 0; target = t; if (!steps) return; var i = 0; var tick = function(){ if (i >= Math.abs(steps)) return; var key = steps > 0 ? "ArrowUp" : "ArrowDown"; var e = new KeyboardEvent("keydown", { key: key, code: key, bubbles: true, cancelable: true }); document.dispatchEvent(e); window.dispatchEvent(e); i++; setTimeout(tick, 60); }; tick(); }' +
+  'function applyTo(t){ t = Math.max(0, Math.min(1, t)); var d = t - cur(); var steps = Math.abs(d) >= 0.1 - 1e-9 ? Math.round(d / 0.1) : 0; target = t; if (!steps) return; var gen = ++applyGen; var i = 0; var tick = function(){ if (gen !== applyGen) return; if (i >= Math.abs(steps)) return; var key = steps > 0 ? "ArrowUp" : "ArrowDown"; var e = new KeyboardEvent("keydown", { key: key, code: key, bubbles: true, cancelable: true }); document.dispatchEvent(e); window.dispatchEvent(e); i++; setTimeout(tick, 60); }; tick(); }' +
+  // клик по кнопке = mute/unmute. Используется нативный шорткат mute приложения
+  // M (TOGGLE_MUTE -> KeyM в реестре шорткатов): тот самый обработчик, что
+  // срабатывает от настоящей клавиатуры. Он запоминает текущую громкость в
+  // ymPlayerPrevVolume, ставит 0, а повторным нажатием точно возвращает
+  // запомненное (без округления до 0.1, в отличие от стрелок). Синтетический
+  // KeyboardEvent тоже запускает этот обработчик (проверено: 10/10) — isTrusted
+  // он не проверяет. applyGen++ отменяет идущий фейд слайдера/колеса, чтобы они
+  // не мешали mute.
+  'function pressM(){ var e = new KeyboardEvent("keydown", { key: "m", code: "KeyM", bubbles: true, cancelable: true }); window.dispatchEvent(e); }' +
+  'function toggleMute(){' +
+    'applyGen++;' +
+    'muted = (cur() !== 0);' +
+    'pressM();' +
+    'fadeUntil = Date.now() + 1500;' +
+    'setIcon();' +
+  '}' +
   'sl.addEventListener("input", function(){ applyTo(parseInt(sl.value, 10) / 100); });' +
   'function onWheel(e){ e.preventDefault(); applyTo(target + (e.deltaY < 0 ? 0.05 : -0.05)); sl.value = String(Math.round(target * 100)); }' +
   'btn.addEventListener("wheel", onWheel, { passive: false });' +
   'pop.addEventListener("wheel", onWheel, { passive: false });' +
   // наведение на значок: шкала появляется с небольшой задержкой и гаснет с задержкой
-  'btn.addEventListener("mouseenter", function(){ clearTimeout(showTimer); showTimer = setTimeout(function(){ if (!sticky) { target = cur(); showPop(); } }, 300); });' +
+  'btn.addEventListener("mouseenter", function(){ clearTimeout(showTimer); showTimer = setTimeout(function(){ target = cur(); showPop(); }, 300); });' +
   'pop.addEventListener("mouseenter", function(){ clearTimeout(hideTimer); });' +
-  'btn.addEventListener("mouseleave", function(){ clearTimeout(showTimer); if (!sticky) { hideTimer = setTimeout(hidePop, 400); } });' +
-  'pop.addEventListener("mouseleave", function(){ if (!sticky) { hideTimer = setTimeout(hidePop, 400); } });' +
-  'btn.addEventListener("click", function(){ sticky = !sticky; clearTimeout(showTimer); clearTimeout(hideTimer); if (sticky) { target = cur(); showPop(); } else { hidePop(); } });' +
-  'setInterval(function(){ var narrow = narrowMq.matches; var w = document.querySelector("[class*=compositePlayerBar]"); var show = narrow && !!w; btn.style.display = show ? "flex" : "none"; if (!show) { pop.style.display = "none"; } else { place(); } }, 500);' +
+  'btn.addEventListener("mouseleave", function(){ clearTimeout(showTimer); hideTimer = setTimeout(hidePop, 400); });' +
+  'pop.addEventListener("mouseleave", function(){ hideTimer = setTimeout(hidePop, 400); });' +
+  'btn.addEventListener("click", function(){ toggleMute(); });' +
+  'setInterval(function(){ var narrow = narrowMq.matches; var w = document.querySelector("[class*=compositePlayerBar]"); var show = narrow && !!w; btn.style.display = show ? "flex" : "none"; if (!show) { pop.style.display = "none"; } else { place(); } if (Date.now() >= fadeUntil) { var _v = cur(); var _m = (_v === 0); if (_m !== muted) { muted = _m; setIcon(); } } }, 500);' +
 '})();';
 
 // Кнопка рабочих режимов окна (только главное окно): пилюля слева в кастомной
