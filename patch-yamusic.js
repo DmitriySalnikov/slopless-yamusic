@@ -253,6 +253,44 @@ const WINMODE_BUTTON_JS = '(function(){' +
   'refresh();' +
 '})();';
 
+// Сохранение экрана «Сейчас играет» при сворачивании (мобильная раскладка).
+// Два нативных триггера сворачивают эту раскладку в узком окне:
+// (a) mousedown по кнопкам заголовка окна (мин/макс/закрыть и наша кнопка
+//     режимов) — обработчик сворачивания лежит ВЫШЕ кнопок, срабатывает через
+//     ~1с; capture-stopPropagation на mousedown обрывает его, а собственный клик
+//     кнопок (свёрнуть/развернуть/закрыть) продолжает работать (это click, не
+//     mousedown);
+// (b) само сворачивание окна: приложение закрывает экран примерно через ~1с
+//     после minimize, пока окно скрыто. Пока окно скрыто (и ещё 2.5с после
+//     возврата), каждые 400мс невидимо переоткрываем экран кликом по обложке в
+//     панели плеера — после восстановления плеер остаётся ровно как был.
+// Проверено live: без фикса реальный клик по «свернуть» ронял экран (~1с), с
+// фиксом (a) синтетический mousedown по кнопке не сворачивает, экран переживает
+// minimize/restore.
+const SLOP_NP_FIX_JS = '(function(){' +
+  'if (window.__sloplessNpFix) return; window.__sloplessNpFix = true;' +
+  'var narrowMq = window.matchMedia("(max-width: 799.98px)");' +
+  'window.addEventListener("mousedown", function(e){' +
+    'if (!narrowMq.matches) return;' +
+    'var t = e.target;' +
+    'if (t && t.tagName === "BUTTON" && t.closest && t.closest("[class*=TitleBar_root]")) e.stopPropagation();' +
+  '}, true);' +
+  'var npOpen = function(){ try { return document.body.innerText.indexOf("Сейчас играет") !== -1; } catch (e) { return false; } };' +
+  'var zoneEl = function(){ var w = document.querySelector("[class*=compositePlayerBar]"); if (!w) return null; var r = w.getBoundingClientRect(); return document.elementFromPoint(Math.round(r.x + 40), Math.round(r.y + r.height / 2)); };' +
+  'var want = false, guard = 0, stopTimer = 0;' +
+  'var tick = function(){ if (!want || !narrowMq.matches) return; if (!npOpen()) { var el = zoneEl(); if (el) el.click(); } };' +
+  'var start = function(){ clearInterval(guard); guard = setInterval(tick, 400); };' +
+  'var stop = function(){ clearInterval(guard); guard = 0; want = false; };' +
+  'document.addEventListener("visibilitychange", function(){' +
+    'clearTimeout(stopTimer);' +
+    'if (document.hidden) {' +
+      'if (narrowMq.matches && npOpen()) { want = true; start(); }' +
+    '} else {' +
+      'if (want) stopTimer = setTimeout(stop, 2500);' +
+    '}' +
+  '});' +
+'})();';
+
 // Удаление аналитики: iframe тегов-счётчиков (tag-sandbox: gtag/ttq/ytm) на
 // yastatic-net.ru. Удаляем на двух уровнях: (1) блокировка запросов через
 // session.webRequest в main-процессе; (2) удаление самих iframe из DOM +
@@ -299,6 +337,7 @@ const INJECTION = [
   '        try { wc.executeJavaScript("window.__sloplessIsMain=" + (globalThis.__sloplessMainWC === wc) + "; " + ' + JSON.stringify(OVERLAY_SCROLLBAR_JS) + ').catch(() => {}); } catch (e) {}',
   '        wc.executeJavaScript(' + JSON.stringify(VOLUME_INJECTION_JS) + ').catch(() => {});',
   '        wc.executeJavaScript(' + JSON.stringify(WINMODE_BUTTON_JS) + ').catch(() => {});',
+   '        wc.executeJavaScript(' + JSON.stringify(SLOP_NP_FIX_JS) + ').catch(() => {});',
 
   '        if (icfg["disable-analytics"] !== false) wc.executeJavaScript(' + JSON.stringify(REMOVE_ANALYTICS_JS) + ').catch(() => {});',
   '      } catch (e) {}',
