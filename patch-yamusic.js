@@ -53,6 +53,9 @@ const DEFAULT_CONFIG_OBJ = {
   'locale': 'ru',
   'disable-intro': true,
   'disable-analytics': true,
+  // полностью скрыть иконку «выбор устройства» в шапках полноэкранного
+  // плеера (моб. и десктопного раскладок); по умолчанию значок показан
+  'hide-device-icon': false,
   'window-border-width': 2,
   'window-border-color': '#ff9d00',
   'download-qualities': ['best', 'good'],
@@ -98,6 +101,11 @@ const SPLASH_CSS = 'div:has(> video source[src*="splash_screen"]) { display: non
 // CSS инертен (у неё внутренний скроллер свой).
 const NAV_FIX_CSS =
   '@media (max-width: 799.98px) {' +
+  // в узкой раскладке полноэкранный плеер — мобильная модалка; десктопный
+  // root (FullscreenPlayerDesktop_root) при этом всё равно существует и
+  // просвечивал в прозрачный TitleBar заголовком трека поверх панели окна —
+  // скрываем его целиком (дублирующая с мобильной модалкой раскладка)
+  '[class*="FullscreenPlayerDesktop_root"] { display: none !important; }' +
   '[class*="compositePlayerBar"] { position: fixed !important; left: 0 !important; right: 0 !important; bottom: 0 !important; top: auto !important; }' +
   'html, body { overflow-y: auto !important; height: auto !important; }' +
   '[class*="TitleBar_root"] { position: fixed !important; top: 0 !important; left: 0 !important; right: 0 !important; z-index: 2147483640 !important; }' +
@@ -105,15 +113,74 @@ const NAV_FIX_CSS =
   // него поверх контента рисуется оверлейный (OVERLAY_SCROLLBAR_JS)
   'html, body { scrollbar-width: none !important; }' +
   'html::-webkit-scrollbar, body::-webkit-scrollbar { width: 0 !important; height: 0 !important; }' +
-  // в высоких узких окнах шапка полноэкранного плеера поднимается в зону
-  // кнопок окна (TitleBar_root, 32 px). Модалка центрируется инлайновым
-  // transform: translate(-50%, -50%), поэтому top/height ломали центровку:
-  // сдвигаем margin-top'ом и ужимаем высоту на те же 32 px (низ остаётся у
-  // края окна, transform/анимация не трогаются). В низких окнах (<= 479 px)
-  // штатное положение не трогаем.
-  '@media (max-width: 799.98px) and (min-height: 480px) {' +
+  // закрываем первый media-блок: без этого закрытия все последующие правила
+  // (второй media и десктопные) вложены в него и на широких окнах мертвы
+  '} ' +
+  // в узком окне шапка полноэкранного плеера поднимается в зону кнопок окна
+  // (TitleBar_root, 32 px). Модалка центрируется инлайновым transform:
+  // translate(-50%, -50%), поэтому top/height ломали центровку: сдвигаем
+  // margin-top'ом и ужимаем высоту на те же 32 px. Сдвиг прижимал нативный
+  // футер (ряд нижних контролов с safe-area padding 40 px) к нижнему краю окна —
+  // в низких окнах контролы обрезались. Лечим скроллом контента: скроллится
+  // Content_root (обёртка контента+футера, display:flex), шапка остаётся в
+  // потоке сверху (нативно она «плавает» над контентом; static + прозрачный
+  // фон = без полос), футер прилипает к низу на фоне, совпадающем с фоном
+  // модалки rgb(25,25,77) (без blur-полос — шапка/футер не должны выглядеть
+  // приклеенными тёмными полосами), height:auto + padding-bottom:0 убирают
+  // зашитые приложением 80px с safe-area padding — ряд контролов у рамки
+  // окна, без пустого зазора снизу. Доскролл до низа — только при фактическом
+  // перекосе, в SLOP_NP_FIX_JS (иначе основной ряд контролов наезжает на
+  // sticky-футер).
+  '@media (max-width: 799.98px) {' +
   '[data-test-id="MOBILE_FULLSCREEN_PLAYER_MODAL"] { margin-top: 16px !important; height: calc(100% - 32px) !important; }' +
-  '}';
+  '[data-test-id="MOBILE_FULLSCREEN_PLAYER_MODAL"] > div:first-child { display: flex !important; flex-direction: column !important; overflow: visible !important; }' +
+  // нативный слайдер перемотки в модалке — input[type=range] высотой всего 8px:
+  // кликать можно было только полосу 1-2 px. Расширяем зону клика до 28px:
+  // высота + отрицательные margin'ы (занимаемое место в потоке остаётся 8px,
+  // соседи не сдвигаются, трек/кружок/визуал не меняются — проверено скриншотами).
+  '[data-test-id="MOBILE_FULLSCREEN_PLAYER_MODAL"] input[type="range"] { height: 28px !important; margin-top: -10px !important; margin-bottom: -10px !important; cursor: pointer; }' +
+  // flex-grow без !important — им управляет инлайн npStretch() (0/1 в
+  // зависимости от того, влезает ли контент); остальное — !important
+  '[class*="FullscreenPlayerMobileContent_root"] { flex-grow: 1; flex-shrink: 1; flex-basis: auto; min-height: 0 !important; overflow-y: auto !important; scrollbar-width: none !important; }' +
+  '[class*="FullscreenPlayerMobileContent_root"]::-webkit-scrollbar { width: 0 !important; height: 0 !important; }' +
+  // padding-top:0 — в низких окнах (<~480px) стилиты приложения сами дают
+  // шапке padding-top:20px: под панелью окна появлялся зазор (на 505px его
+  // нет, на 440px — есть). На десктопе он не нужен.
+  // padding-right:12px — у нативной шапки padding-right:0, и правые иконки
+  // (очередь, выбор устройства) упираются в самый край окна (зазор 1 px, в
+  // узких окнах значок заезжал за кадр)
+  '[class*="FullscreenPlayerMobile_header"] { position: static !important; z-index: 3 !important; padding-top: 0 !important; padding-right: 12px !important; }' +
+  // футер: height:auto снимает зашитую приложением высоту 80px (в неё входил
+  // safe-area padding 40px — отсюда пустой зазор под рядом контролов),
+  // padding-bottom:0 ужимает его до 44px: ряд оказывается у рамки окна, и на
+  // обычном скролле футер больше не наезжает на основные контролы.
+  '[class*="FullscreenPlayerMobile_footer"] { position: sticky !important; bottom: 0 !important; z-index: 2 !important; background: rgb(25, 25, 77) !important; height: auto !important; min-height: 0 !important; padding-bottom: 0 !important; }' +
+  // «короткий» вариант плеера (обложка миниатюрой у названия трека — ширина
+  // ≳620 px): контент нативно растянут на всю модалку и оставляет огромную
+  // дыру между контролами и рядом низа (в ваниле из-за неё же ряд обрывался
+  // краем окна). На модальном корне висит класс .slopless-mini (вешает
+  // npStretch): root/inner/wrapper ужимаем до контента (height/flex auto +
+  // align-self flex-start — иначе row-flex inner растягивает wrapper по
+  // высоте) — карточка компактная, ряд низа идёт сразу под контролами.
+  '.slopless-mini [class*="FullscreenPlayerMobileContent_root"] { height: auto !important; flex: 0 0 auto !important; }' +
+  '.slopless-mini [class*="FullscreenPlayerMobileContent_content"] { flex: 0 0 auto !important; height: auto !important; align-items: flex-start !important; }' +
+  '.slopless-mini [class*="FullscreenPlayerMobileContent_wrapper"] { align-self: flex-start !important; height: auto !important; flex: 0 0 auto !important; }' +
+  '}' +
+  // Десктопный полноэкранный плеер (широкие окна и доп. окно, без media —
+  // раскладка переключается шире 800 px, а обрезается плеер в низких окнах
+  // любой ширины): контент центрируется и в низких окнах обрезается сверху
+  // и снизу (у обёртки overflow:hidden). Content_root делаем скроллируемым,
+  // внутреннему блоку — auto-маргинами (safe centering: пока контента мало,
+  // маргиналины делят место и блок отцентрован; когда много — маргиналины 0
+  // и скролл работает от верха). Нативный скроллбар снова скрыт.
+  '[class*="FullscreenPlayerDesktopContent_root"] { overflow-y: auto !important; scrollbar-width: none !important; }' +
+  '[class*="FullscreenPlayerDesktopContent_root"]::-webkit-scrollbar { width: 0 !important; height: 0 !important; }' +
+  // внутренний блок плеера нативно absolute + transform-центровка по dvh:
+  // при прокрутке корня он бы не двигался, а верх обрезанного контента был
+  // бы недостижим. Делааем его обычным flex-элементом с auto-маргинами
+  // (safe centering: контента мало — отцентрован; много — маргиналины 0,
+  // скролл работает от верха).
+  '[class*="FullscreenPlayerDesktopContent_fullscreenConte"] { position: static !important; transform: none !important; margin: auto !important; }';
 
 // Оверлейный скроллбар для узкой раскладки: полупрозрачная серая скруглённая
 // полоска поверх контента (position:fixed, pointer-events на thumb только у
@@ -128,17 +195,28 @@ const OVERLAY_SCROLLBAR_JS = '(function(){' +
   // TitleBar_root + 4px); в доп. окнах — как раньше (6px)
   'var topOff = function(){ if (window.__sloplessIsMain !== true) return 6; var tb = document.querySelector("[class*=TitleBar_root]"); if (tb && getComputedStyle(tb).display !== "none") { var r = tb.getBoundingClientRect(); if (r.bottom > 0) return Math.round(r.bottom) + 4; } return 6; };' +
   'var bar = document.createElement("div");' +
-  'bar.style.cssText = "position:fixed;top:6px;bottom:6px;right:3px;width:6px;z-index:2147483647;pointer-events:none;opacity:0;transition:opacity .2s;";' +
+  // z-index 399: ниже модальных слоёв приложения (плеер и его модалки —
+  // z=400, fixed на весь вьюпорт), но выше контента страницы. С открытым
+  // плеером полоска оказывается за модалкой (невидима и не перехватывает
+  // клики), с закрытым — работает поверх страницы; раньше она лежала над
+  // всем (2147483647) и накрывала правые иконки шапки плеера
+  'bar.style.cssText = "position:fixed;top:6px;bottom:6px;right:3px;width:6px;z-index:399;pointer-events:none;opacity:0;transition:opacity .2s;";' +
   'var thumb = document.createElement("div");' +
   'thumb.style.cssText = "position:absolute;left:0;right:0;top:0;height:40px;background:rgba(158,158,158,.55);border-radius:3px;pointer-events:auto;cursor:pointer;";' +
   'bar.appendChild(thumb);' +
   '(document.documentElement || document.body).appendChild(bar);' +
   'function metrics(){ var de = document.documentElement; var sh = Math.max(de.scrollHeight, document.body ? document.body.scrollHeight : 0); return { sh: sh, ch: window.innerHeight, st: window.scrollY || de.scrollTop || 0 }; }' +
+  'function hideBar(){ bar.style.opacity = "0"; thumb.style.pointerEvents = "none"; }' +
   'function update(){' +
-  '  if (!narrowMq.matches) { bar.style.opacity = "0"; return; }' +
+  '  if (!narrowMq.matches) { hideBar(); return; }' +
+  // пока открыт полноэкранный плеер (моб. модалка или десктопный root),
+  // страница не скроллится, а правые иконки его шапки (очередь, выбор
+  // устройства) лежат под полоской — прячем её и гасим pointer-events thumb
+  '  if (document.querySelector("[data-test-id=MOBILE_FULLSCREEN_PLAYER_MODAL]") || document.querySelector("[class*=_root_size_fullscreen]")) { hideBar(); return; }' +
   '  var m = metrics();' +
-  '  if (m.sh <= m.ch + 4) { bar.style.opacity = "0"; return; }' +
+  '  if (m.sh <= m.ch + 4) { hideBar(); return; }' +
   '  bar.style.opacity = "1";' +
+  '  thumb.style.pointerEvents = "auto";' +
   '  var t = topOff();' +
   '  bar.style.top = t + "px";' +
   '  var track = m.ch - t - 6;' +
@@ -242,13 +320,21 @@ const WINMODE_BUTTON_JS = '(function(){' +
   // До появления TitleBar_root (React рендерит позже dom-ready) кнопка живёт
   // как fixed-оверлей, затем переезжает внутрь рамки; React-ре-рендеры не
   // выкидывают её (страховка — проверка parentElement в том же интервале).
+  // кнопка режимов: всегда слева в полоске (top:4) — не движется.
+  // Когда страница прокручена и шапка свернулась, круглая стрелка «назад»
+  // уезжает под drag-регион TitleBar (y 0..32), и верх стрелки становится
+  // некликабельным (drag-регион перехватывает клики независимо от z-index).
+  // В этом состоянии опускаем саму стрелку ниже полоски (translateY) и поднимаем её z-index-ом над каруселью в шапке
+  // чтобы всей кнопкой можно было нажать; кнопка режимов при этом остаётся
+  // на месте. В обычном состоянии стрелка лежит ниже полоски (y 45..77) —
+  // сдвиг не нужен.
   'btn.style.cssText = "position:fixed;left:6px;top:4px;z-index:2147483646;height:24px;padding:0 10px;border:1px solid rgba(255,255,255,.3);border-radius:12px;font:11px/24px system-ui,sans-serif;color:#fff;cursor:pointer;-webkit-app-region:no-drag;";' +
   'var attach = function(){ var tb = document.querySelector("[class*=TitleBar_root]"); if (tb && tb !== btn.parentElement) { tb.appendChild(btn); btn.style.position = "absolute"; return true; } return false; };' +
   'function paint(m){ btn.textContent = "Режим " + m; btn.style.background = m === 2 ? "rgba(70,150,100,.8)" : "rgba(70,110,190,.8)"; }' +
   'function refresh(){ fetch(WM + "state?" + T).then(function(r){ return r.json(); }).then(function(j){ paint(j.mode); }).catch(function(){}); }' +
   'btn.addEventListener("click", function(){ fetch(WM + "switch?" + T).then(function(r){ return r.json(); }).then(function(j){ paint(j.mode); }).catch(function(){}); });' +
   'document.documentElement.appendChild(btn);' +
-  'setInterval(function(){ attach(); }, 500);' +
+  'setInterval(function(){ attach(); var abs = document.querySelectorAll("button[aria-label=\'Вернуться назад\']"); function gtY(el){ var t = el.style.transform || ""; var a = t.indexOf("("); var b = t.indexOf("px)"); return (a >= 0 && b > a) ? parseFloat(t.substring(a + 1, b)) : 0; } var under = false; var natTop = 0; for (var i = 0; i < abs.length; i++) { var nt = abs[i].getBoundingClientRect().top - gtY(abs[i]); if (i === 0) natTop = nt; if (nt >= 0 && nt < 30) under = true; } if (under && document.querySelector("[data-test-id=MOBILE_FULLSCREEN_PLAYER_MODAL]")) under = false; var tb = document.querySelector("[class*=TitleBar_root]"); btn.style.top = "4px"; if (tb && btn.parentElement === tb) btn.style.position = "absolute"; else if (btn.parentElement !== tb) btn.style.position = "fixed"; var shift = 0; if (under && tb) shift = Math.max(0, Math.round(tb.getBoundingClientRect().bottom + 4 - natTop)); for (var j = 0; j < abs.length; j++) { var want = shift ? "translateY(" + shift + "px)" : ""; if (abs[j].style.transform !== want) abs[j].style.transform = want; var wz = shift ? "2147483647" : ""; if (abs[j].style.zIndex !== wz) abs[j].style.zIndex = wz; } }, 500);' +
   'paint(1);' +
   'refresh();' +
 '})();';
@@ -276,6 +362,35 @@ const SLOP_NP_FIX_JS = '(function(){' +
     'if (t && t.tagName === "BUTTON" && t.closest && t.closest("[class*=TitleBar_root]")) e.stopPropagation();' +
   '}, true);' +
   'var npOpen = function(){ try { return document.body.innerText.indexOf("Сейчас играет") !== -1; } catch (e) { return false; } };' +
+  // Футер ужат (height:auto, padding-bottom:0 — см. NAV_FIX_CSS), поэтому на
+  // обычном скролле он не наезжает на контролы и доскролл не нужен. Если же
+  // перекос всё-таки есть (очень низкие окна), в 2.5-секундном окне после
+  // открытия/ресайза/роста контента доскроллим до низа — но только по факту
+  // пересечения прямоугольников контролов и футера: доскролл «на всякий
+  // случай» лишь срезал бы верх обложки зря (баг «обложка заезжает под
+  // верхнюю панель» после ресайза). Намерение пользователя =
+  // wheel/pointerdown/touchstart на контейнере (сбросы скролла React-ем при
+  // подгрузке обложки их не дают); пока оно не выражено — интервал чинит
+  // перекос (2.5с окно после npPush).
+  'var npCont = function(){ var m = document.querySelector("[data-test-id=MOBILE_FULLSCREEN_PLAYER_MODAL]"); return m ? m.querySelector("[class*=FullscreenPlayerMobileContent_root]") : null; };' +
+  // намерение пользователя = wheel/pointerdown/touchstart на контейнере;
+  // сбросы скролла React-ем (подгрузка обложки) их не дают
+  'var npUserScrolled = false;' +
+  '["wheel", "pointerdown", "touchstart"].forEach(function(ev){ document.addEventListener(ev, function(e){ var cont = npCont(); if (cont && e.target && cont.contains(e.target)) npUserScrolled = true; }, true); });' +
+  'var npUntil = 0, npLastH = 0;' +
+  'var npPush = function(){ npUntil = Date.now() + 2500; npUserScrolled = false; };' +
+  // растягивать Content_root (flex:1) можно только когда контент реально не
+  // влезает: в «коротком» варианте (мини-обложка у названия трека) нативный
+  // контент компактнее модалки, и растяжение оставляло бы пустую дыру между
+  // контролами и прилипшим рядом; при влезании — компакт как в ваниле.
+  // Также «выбор устройства» нативно живёт в PlayingNow_root (absolute
+  // right:0 от фикс-рута) и перекрывается с очередью в шапке: переносим его
+  // в поток шапки последним flex-элементом (после очереди) — верстка сама
+  // ставит их рядом, от кромки окна отодвигает padding-right шапки.
+  'var npStretch = function(cont){ var m = cont.closest("[data-test-id=MOBILE_FULLSCREEN_PLAYER_MODAL]"); if (!m) return; var img = m.querySelector("img"); var mini = !!img && img.getBoundingClientRect().height <= 60; if (m.classList.contains("slopless-mini") !== mini) m.classList.toggle("slopless-mini", mini); var hdr = m.querySelector("[class*=FullscreenPlayerMobile_header]"); var inn = cont.firstElementChild; var ftr = cont.children[cont.children.length - 1]; var nat = (inn ? inn.offsetHeight : 0) + (ftr ? ftr.offsetHeight : 0); var avail = m.clientHeight - (hdr ? hdr.offsetHeight : 0); var want = nat > avail + 4 ? "1" : "0"; if (cont.style.flexGrow !== want) cont.style.flexGrow = want; var dev = null; var ab = m.querySelectorAll("button"); for (var i = 0; i < ab.length; i++) { var a = ((ab[i].getAttribute("aria-label") || "") + " " + (ab[i].getAttribute("title") || "")).toLowerCase(); if (a.indexOf("устройств") > -1) { dev = ab[i]; break; } } if (dev) { var hdr2 = m.querySelector("[class*=FullscreenPlayerMobile_header]"); if (hdr2 && dev.parentElement !== hdr2) hdr2.appendChild(dev); if (dev.style.position !== "static") { dev.style.position = "static"; dev.style.right = "auto"; dev.style.left = "auto"; dev.style.top = "auto"; dev.style.marginLeft = "6px"; } } };' +
+  'setInterval(function(){ var cont = npCont(); if (!cont) return; npStretch(cont); if (cont.scrollHeight !== npLastH) { npLastH = cont.scrollHeight; npUntil = Date.now() + 2500; } if (Date.now() < npUntil && !npUserScrolled && cont.scrollTop < cont.scrollHeight - cont.clientHeight - 2) { var m = cont.closest("[data-test-id=MOBILE_FULLSCREEN_PLAYER_MODAL]") || document; var ctl = m.querySelector("[class*=SonataFullscreenControlsMobile_root]"); var ftr = m.querySelector("[class*=FullscreenPlayerMobile_footer]"); if (ctl && ftr && ctl.getBoundingClientRect().bottom > ftr.getBoundingClientRect().top - 2) cont.scrollTop = cont.scrollHeight; } }, 150);' +
+  'try { new MutationObserver(function(){ if (npCont()) npPush(); }).observe(document.body, { childList: true, subtree: true }); } catch (e) {}' +
+  'window.addEventListener("resize", function(){ setTimeout(npPush, 150); });' +
   'var zoneEl = function(){ var w = document.querySelector("[class*=compositePlayerBar]"); if (!w) return null; var r = w.getBoundingClientRect(); return document.elementFromPoint(Math.round(r.x + 40), Math.round(r.y + r.height / 2)); };' +
   'var want = false, guard = 0, stopTimer = 0;' +
   'var tick = function(){ if (!want || !narrowMq.matches) return; if (!npOpen()) { var el = zoneEl(); if (el) el.click(); } };' +
@@ -290,6 +405,24 @@ const SLOP_NP_FIX_JS = '(function(){' +
     '}' +
   '});' +
 '})();';
+
+// Удаление аналитики: iframe тегов-счётчиков (tag-sandbox: gtag/ttq/ytm) на
+// yastatic-net.ru. Удаляем на двух уровнях: (1) блокировка запросов через
+// session.webRequest в main-процессе; (2) удаление самих iframe из DOM +
+// MutationObserver, чтобы тег-менеджер не пересоздавал их (иначе снова взведётся
+// отдельный renderer-процесс на чужой сайт). Auth-iframe (yandex.ru/user-id)
+// НЕ трогаем — он про сессию, а не про аналитику. Отключение — config
+// "disable-analytics": false.
+// Скрыть иконку «выбор устройства» в шапках полноэкранного плеера (config
+// "hide-device-icon": true). Кнопка ищется по aria-label/title (подстрока
+// «устройств»); MutationObserver пере-применяет display:none при перемонти-
+//ровании модалки плеера (открытие/закрытие экрана).
+const HIDE_DEVICE_ICON_JS = '(function(){' +
+  'if (window.__sloplessHideDev) return; window.__sloplessHideDev = true;' +
+  'function hide(){ var bs = document.querySelectorAll("button"); for (var i = 0; i < bs.length; i++) { var a = ((bs[i].getAttribute("aria-label") || "") + " " + (bs[i].getAttribute("title") || "")).toLowerCase(); if (a.indexOf("устройств") > -1) bs[i].style.display = "none"; } }' +
+  'hide();' +
+  'try { new MutationObserver(hide).observe(document.body, { childList: true, subtree: true }); } catch (e) {}' +
+  '})();';
 
 // Удаление аналитики: iframe тегов-счётчиков (tag-sandbox: gtag/ttq/ytm) на
 // yastatic-net.ru. Удаляем на двух уровнях: (1) блокировка запросов через
@@ -340,6 +473,7 @@ const INJECTION = [
    '        wc.executeJavaScript(' + JSON.stringify(SLOP_NP_FIX_JS) + ').catch(() => {});',
 
   '        if (icfg["disable-analytics"] !== false) wc.executeJavaScript(' + JSON.stringify(REMOVE_ANALYTICS_JS) + ').catch(() => {});',
+  '        if (icfg["hide-device-icon"] === true) wc.executeJavaScript(' + JSON.stringify(HIDE_DEVICE_ICON_JS) + ').catch(() => {});',
   '      } catch (e) {}',
   '    });',
   '    wc.on("did-finish-load", () => {',
@@ -418,6 +552,20 @@ const WINSTATE_INJECTION = `  // --- window state persistence (Slopless patch) -
             let pu = "";
             try { const u = new URL(savedUrl); if (u.protocol === "music-application:") pu = u.pathname + u.search; } catch (e) {}
             if (pu && pu !== "/" && pu !== "") {
+              // текущий роут окна (pathname+search); t/d — наполненность,
+              // нужны только для трасс в inject.log
+              const pageState = () => new Promise((resolve) => {
+                try {
+                  window.webContents.executeJavaScript("JSON.stringify({ u: location.pathname + location.search, t: document.body ? document.body.innerText.trim().length : 0, d: document.querySelectorAll('[data-test-id]').length })")
+                    .then((raw) => {
+                      let n = { u: "", t: 0, d: 0 };
+                      try { n = JSON.parse(raw); } catch (e) {}
+                      resolve(n);
+                    })
+                    .catch(() => resolve({ u: "", t: 0, d: 0 }));
+                } catch (e) { resolve({ u: "", t: 0, d: 0 }); }
+              });
+              const sendPu = () => { try { if (!window.isDestroyed()) window.webContents.send("desktop:navigation:open-deeplink", pu); } catch (e) {} };
               let fired = false;
               const onReady = (event) => {
                 try {
@@ -425,31 +573,59 @@ const WINSTATE_INJECTION = `  // --- window state persistence (Slopless patch) -
                   fired = true;
                   const el = require("electron");
                   el.ipcMain.removeListener("desktop:application:ready", onReady);
-                  window.webContents.send("desktop:navigation:open-deeplink", pu);
-                  wlog("page restored -> " + pu);
-                  // Страх-страховка: на холодном старте к ready сессия может быть
-                  // ещё не готова и страница запросит пустую оболочку. Через 2.5 c
-                  // смотрим innerText и число data-test-id: если оболочка пуста —
-                  // форсируем ремаунт ("/" затем целевая), данные перезапросятся.
+                  // Восстановление «уходит в тень», как только становится не нужно:
+                  // целевая страница загружена ИЛИ пользователь перешёл куда-то
+                  // (роут не «/» и не цель). Без этого догонялка мешала навигации
+                  // в первые секунды после открытия. «/» не отправляется никогда.
+                  let settled = false;
+                  let emptyFixes = 0;
+                  pageState().then((n) => {
+                    if (window.isDestroyed() || settled) return;
+                    if (n.u === "/" || n.u === "") {
+                      // ровно одна навигация на восстановление
+                      sendPu();
+                      wlog("page restored -> " + pu);
+                    } else if (n.u !== pu) {
+                      // уже где-то (фронт/пользователь ушёл) — не вмешиваемся
+                      wlog("skip restore (at " + n.u + ")");
+                      settled = true;
+                    }
+                    // если уже на цели — ничего; наполненность проверит догонялка ниже
+                  });
+                  // Догонялка: повторяет проглоченный deeplink (страница всё ещё на «/»),
+                  // а если целевая страница осталась пустой оболочкой (данные не дозагру-
+                  // зились — мало data-test-id), повторяет deeplink на цель, чтобы она
+                  // перезагрузилась. Символ «/» не отправляется никогда — перехода на
+                  // стартовую страницу не будет. Как только пользователь уходит на свою
+                  // страницу — встаём и не мешаем.
                   let tries = 0;
                   const retry = () => {
                     tries++;
-                    if (window.isDestroyed() || tries > 4) return;
-                    window.webContents.executeJavaScript("JSON.stringify({ t: document.body ? document.body.innerText.trim().length : 0, d: document.querySelectorAll('[data-test-id]').length })")
-                      .then((raw) => {
-                        if (window.isDestroyed()) return;
-                        let n = {};
-                        try { n = JSON.parse(raw); } catch (e) {}
-                        if (n.t > 0 && n.t < 500 && n.d < 150) {
-                          wlog("page blank (t=" + n.t + " d=" + n.d + "), remount via / + deeplink");
-                          window.webContents.send("desktop:navigation:open-deeplink", "/");
-                          setTimeout(() => {
-                            try { if (!window.isDestroyed()) window.webContents.send("desktop:navigation:open-deeplink", pu); } catch (e) {}
-                          }, 1200);
+                    if (window.isDestroyed() || tries > 4 || settled) return;
+                    pageState().then((n) => {
+                      if (window.isDestroyed() || settled) return;
+                      if (n.u === pu) {
+                        if (n.d < 60) {
+                          if (emptyFixes < 3) {
+                            emptyFixes++;
+                            wlog("page at " + pu + " empty (d=" + n.d + "), raw reload");
+                            // та же страница, но «сырой» навигацией: IPC-deeplink на тот же роут
+                            // роутер игнорирует (no-op), а location.href перезагружает страницу,
+                            // данные дозагружаются. Символ «/» не используется.
+                            try { if (!window.isDestroyed()) window.webContents.executeJavaScript("location.href = 'music-application://desktop" + pu + "';").catch(function () {}); } catch (e) {}
+                          } else {
+                            settled = true;
+                          }
+                        } else {
+                          settled = true;
                         }
-                        setTimeout(retry, 2500);
-                      })
-                      .catch(() => {});
+                        return;
+                      }
+                      if (n.u === "/") { wlog("retry deeplink (still at /)"); sendPu(); return; }
+                      wlog("user navigated to " + n.u + ", restore stands down");
+                      settled = true;
+                    });
+                    setTimeout(retry, 2500);
                   };
                   setTimeout(retry, 2500);
                 } catch (e) { wlog("restore err " + (e && e.message)); }
@@ -1323,6 +1499,16 @@ function main() {
   // вшитого в этот скрипт (отдельного файла-шаблона в папке проекта нет)
   const LIVE_CFG_PATH = path.join(SLOP_DIR, 'config.json');
   if (!fs.existsSync(LIVE_CFG_PATH)) { fs.writeFileSync(LIVE_CFG_PATH, DEFAULT_CONFIG_JSON, 'utf8'); info('config.json создан из заводского шаблона (вшит в скрипт)'); }
+  else {
+    // self-heal: докидываем недостающие ключи (новые опции патча), не трогая
+    // значения, которые пользователь уже проставил
+    try {
+      const cur = JSON.parse(fs.readFileSync(LIVE_CFG_PATH, 'utf8'));
+      let added = 0;
+      for (const k of Object.keys(DEFAULT_CONFIG_OBJ)) { if (!(k in cur)) { cur[k] = DEFAULT_CONFIG_OBJ[k]; added++; } }
+      if (added) { fs.writeFileSync(LIVE_CFG_PATH, JSON.stringify(cur, null, 2), 'utf8'); info('config.json: добавлены недостающие ключи (' + added + ')'); }
+    } catch (e) { info('config.json: ошибка разбора при self-heal — ' + e.message); }
+  }
 
   const asarBuf = fs.readFileSync(ASAR_PATH);
   const { header } = parseAsar(asarBuf);
